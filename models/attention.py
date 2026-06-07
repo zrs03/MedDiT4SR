@@ -360,21 +360,16 @@ class AttentionZero(Attention):
             qk_norm=qk_norm,
             eps=eps,)
         self.scale = scale
-        self.to_q_control_ADD1 = zero_module(nn.Linear(self.query_dim, self.inner_dim, bias=self.use_bias))
-        self.to_k_control_ADD1 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        self.to_v_control_ADD1 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        self.to_q_control_ADD2 = zero_module(nn.Linear(self.query_dim, self.inner_dim, bias=self.use_bias))
-        self.to_k_control_ADD2 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        self.to_v_control_ADD2 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        
-        self.norm_q_ADD = copy.deepcopy(self.norm_q)
-        self.norm_k_ADD = copy.deepcopy(self.norm_k)
+        self.to_q_control_ADD = copy.deepcopy(self.to_q)
+        self.to_k_control_ADD = copy.deepcopy(self.to_k)
+        self.to_v_control_ADD = copy.deepcopy(self.to_v)
+
+        # self.norm_q_ADD = copy.deepcopy(self.norm_q)
+        # self.norm_k_ADD = copy.deepcopy(self.norm_k)
 
         self.to_out_control_ADD = nn.ModuleList([])
         self.to_out_control_ADD.append(nn.Linear(self.inner_dim, self.out_dim, bias=True))
         self.to_out_control_ADD.append(nn.Dropout(self.dropout))
-        # self.to_out_control_ADD[0].weight.data.copy_(self.to_out[0].weight.data)
-        # self.to_out_control_ADD[0].bias.data.copy_(self.to_out[0].bias.data)
         self.to_out_control_ADD[0].load_state_dict(
             self.to_out[0].state_dict()
         )
@@ -423,15 +418,22 @@ class JointAttnProcessor2_0:
 
         inner_dim = key.shape[-1]
         head_dim = inner_dim // attn.heads
+        
+        Nc = hidden_states_control.shape[1]  # token 数 N，不是 C
+        h = w = int(math.sqrt(Nc))
+
+        res = hidden_states_control
+        if h * w == Nc:
+            res = attn.adapter_ADD(res)
 
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-            
+        
         # `control` projections.
-        query_control = attn.to_q_control_ADD1(attn.to_q(hidden_states_control))
-        key_control = attn.to_k_control_ADD1(attn.to_k(hidden_states_control))
-        value_control = attn.to_v_control_ADD1(attn.to_v(hidden_states_control))
+        query_control = attn.to_q_control_ADD(hidden_states_control)
+        key_control = attn.to_k_control_ADD(hidden_states_control)
+        value_control = attn.to_v_control_ADD(hidden_states_control)
 
         query_control = query_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key_control = key_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
@@ -444,7 +446,7 @@ class JointAttnProcessor2_0:
         if attn.norm_k is not None:
             key = attn.norm_k(key)
             key_control = attn.norm_k(key_control)
-
+            
         if encoder_hidden_states is not None:
                 
             # `context` projections.
@@ -460,96 +462,40 @@ class JointAttnProcessor2_0:
                 encoder_hidden_states_query_proj = attn.norm_added_q(encoder_hidden_states_query_proj)
             if attn.norm_added_k is not None:
                 encoder_hidden_states_key_proj = attn.norm_added_k(encoder_hidden_states_key_proj)
-                
-            control_query = torch.cat([query_control, encoder_hidden_states_query_proj], dim=2)
-            control_key = torch.cat([key_control, encoder_hidden_states_key_proj], dim=2)
-            control_value = torch.cat([value_control, encoder_hidden_states_value_proj], dim=2)
-            
-            control_hidden = F.scaled_dot_product_attention(
-                control_query,
-                control_key,
-                control_value,
-                dropout_p=0.0,
-                is_causal=False,
-            )
-            
-            Nc = query_control.shape[2]
-            control_hidden = control_hidden[:, :, :Nc]
-            control_hidden_flat = (
-                control_hidden.transpose(1,2)
-                .reshape(batch_size, Nc, attn.heads * head_dim)
-            )
-            
-            h = w = int(math.sqrt(Nc))
-            if h * w == Nc:
-                control_hidden_flat = attn.adapter_ADD(
-                    control_hidden_flat,
-                    h,
-                    w,
-                )
-                        
-            query_control = attn.to_q_control_ADD2(
-                control_hidden_flat
-            )
-            key_control = attn.to_k_control_ADD2(
-                control_hidden_flat
-            )
-            value_control = attn.to_v_control_ADD2(
-                control_hidden_flat
-            )
-            
-            query_control = query_control.view(
-                batch_size, Nc, attn.heads, head_dim
-            ).transpose(1,2)
 
-            key_control = key_control.view(
-                batch_size, Nc, attn.heads, head_dim
-            ).transpose(1,2)
-
-            value_control = value_control.view(
-                batch_size, Nc, attn.heads, head_dim
-            ).transpose(1,2)
-            
-            query_control = attn.norm_q_ADD(query_control)
-            key_control = attn.norm_k_ADD(key_control)
-            
-            query = torch.cat([query, query_control], dim=2)
-            key = torch.cat([key, key_control], dim=2)
-            value = torch.cat([value, value_control], dim=2)
-
-            # # attention
-            # query = torch.cat([query, query_control, encoder_hidden_states_query_proj], dim=2)
-            # key = torch.cat([key, key_control, encoder_hidden_states_key_proj], dim=2)
-            # value = torch.cat([value, value_control, encoder_hidden_states_value_proj], dim=2)
+            # attention
+            query = torch.cat([query, query_control, encoder_hidden_states_query_proj], dim=2)
+            key = torch.cat([key, key_control, encoder_hidden_states_key_proj], dim=2)
+            value = torch.cat([value, value_control, encoder_hidden_states_value_proj], dim=2)
         
         else :
             query = torch.cat([query, query_control], dim=2)
             key = torch.cat([key, key_control], dim=2)
             value = torch.cat([value, value_control], dim=2)
-            
+    
         hidden_states = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False)
         hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
         hidden_states = hidden_states.to(query.dtype)
 
         if encoder_hidden_states is not None:                
-            # # Split the attention outputs.
-            # hidden_states, encoder_hidden_states = (
-            #     hidden_states[:, : residual.shape[1]],
-            #     hidden_states[:, residual.shape[1] :],
-            # )
+            # Split the attention outputs.
+            hidden_states, encoder_hidden_states = (
+                hidden_states[:, : 2 * res.shape[1]],
+                hidden_states[:, 2 * res.shape[1] :],
+            )
             if not attn.context_pre_only:
                 encoder_hidden_states = attn.to_add_out(encoder_hidden_states)
 
 
         hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        # hidden_states_control = hidden_states_control + hidden_states_control_res
 
         # linear proj
         hidden_states = attn.to_out[0](hidden_states)
         # dropout
         hidden_states = attn.to_out[1](hidden_states)
        
-        hidden_states_control = attn.to_out_control_ADD(hidden_states_control)
+        hidden_states_control = attn.to_out_control_ADD[0](hidden_states_control)
+        hidden_states_control = attn.to_out_control_ADD[1](hidden_states_control)
 
         hidden_states = torch.cat([hidden_states, hidden_states_control], dim=1)
 

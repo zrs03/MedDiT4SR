@@ -1,50 +1,53 @@
+import math
 import torch
 import torch.nn as nn
-from timm.layers import LayerNorm2d
-import math
-import torch.nn.functional as F
 from einops import rearrange
-
 
 class SRAdapter(nn.Module):
     def __init__(
         self,
         hidden_size,
-        scale=2,
-        bottleneck_ratio=1,
+        scale=4,               # 默认下采样尺度改为你要求的 4
+        bottleneck_ratio=1,    # 如果通道不膨胀，其实不需要太大的 ratio，甚至设为 1 也可以
     ):
         super().__init__()
 
         self.scale = scale
-
-        merged_dim = hidden_size * scale * scale
+        # 通道数不再膨胀，保持不变
         bottleneck_dim = hidden_size // bottleneck_ratio
 
-        self.down_proj = nn.Conv2d(
-            merged_dim,
-            bottleneck_dim,
-            1
+        # 1. 下采样层：使用带步长 (stride) 的卷积，将分辨率缩小 1/scale
+        # kernel_size 设为 scale，stride 设为 scale，正好对应不重叠的切块
+        self.down_sample = nn.Conv2d(
+            in_channels=hidden_size,
+            out_channels=bottleneck_dim,
+            kernel_size=scale,
+            stride=scale,
+            padding=0
         )
 
         self.act = nn.GELU()
 
-        self.up_proj = nn.Conv2d(
-            bottleneck_dim,
-            merged_dim,
-            1
+        # 2. 上采样层：使用转置卷积 (ConvTranspose2d) 将分辨率放大回原来的尺寸
+        self.up_sample = nn.ConvTranspose2d(
+            in_channels=bottleneck_dim,
+            out_channels=hidden_size,
+            kernel_size=scale,
+            stride=scale,
+            padding=0
         )
 
-        # zero init
-        nn.init.zeros_(self.up_proj.weight)
-        nn.init.zeros_(self.up_proj.bias)
+        # zero init，保证初始状态下这个 Adapter 不会干扰原有模型
+        nn.init.zeros_(self.up_sample.weight)
+        nn.init.zeros_(self.up_sample.bias)
 
     def forward(self, x):
-
-        B,N,C = x.shape
+        B, N, C = x.shape
 
         h = w = int(math.sqrt(N))
-        assert h*w == N
+        assert h * w == N, "Sequence length must be a perfect square."
 
+        # 1. 一维序列变回二维特征图
         x2d = rearrange(
             x,
             "b (h w) c -> b c h w",
@@ -52,27 +55,16 @@ class SRAdapter(nn.Module):
             w=w,
         )
 
-        # Patch Merge
-        x_merge = rearrange(
-            x2d,
-            "b c (h s1) (w s2) -> b (c s1 s2) h w",
-            s1=self.scale,
-            s2=self.scale,
-        )
-
-        feat = self.down_proj(x_merge)
+        # 2. 下采样：分辨率变成 (h/scale, w/scale)，通道数变成 bottleneck_dim
+        feat = self.down_sample(x2d)
+        
+        # 3. 激活
         feat = self.act(feat)
-        feat = self.up_proj(feat)
+        
+        # 4. 上采样：分辨率恢复成 (h, w)，通道数恢复成 C (hidden_size)
+        feat = self.up_sample(feat)
 
-        # Patch Expand
-        feat = rearrange(
-            feat,
-            "b (c s1 s2) h w -> b c (h s1) (w s2)",
-            s1=self.scale,
-            s2=self.scale,
-            c=C,
-        )
-
+        # 5. 二维特征图变回一维序列
         feat = rearrange(
             feat,
             "b c h w -> b (h w) c"
