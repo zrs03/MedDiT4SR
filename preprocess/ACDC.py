@@ -34,7 +34,7 @@ def get_all_slices(nii_path):
     for i in range(num_slices):
         slice_img = volume[:, :, i]
         slice_img = normalize_to_uint8(slice_img)
-        slices.append((slice_img, i)) # 保存切片数据和对应的索引
+        slices.append((slice_img, i))
 
     return slices
 
@@ -98,125 +98,67 @@ def process_image(img, lr_size, gt_size, ksize=5):
 
 
 def save_split(split, save_dir, split_name, lr_size, gt_size):
-    # 增加 'prompt' 文件夹
+    # 创建所有必要的文件夹
     lr_dir = os.path.join(save_dir, split_name, "lr")
     gt_dir = os.path.join(save_dir, split_name, "gt")
     prompt_dir = os.path.join(save_dir, split_name, "prompt")
+    bicubic_dir = os.path.join(save_dir, split_name, "sr_bicubic")
 
     make_dir(lr_dir)
     make_dir(gt_dir)
     make_dir(prompt_dir)
+    make_dir(bicubic_dir)
 
-    for path in tqdm(split):
-        # -------------------------
-        # Load all slices
-        # -------------------------
+    for path in tqdm(split, desc=f"Processing {split_name}"):
         slices = get_all_slices(path)
-        
-        # 提取基础文件名，去掉 .nii.gz
         base_name = os.path.basename(path).replace(".nii.gz", "")
 
         for img, slice_idx in slices:
-            # -------------------------
-            # Process LR / GT
-            # -------------------------
-            lr, gt = process_image(
-                img,
-                lr_size,
-                gt_size
+            # 1. 生成 LR 和 GT
+            lr, gt = process_image(img, lr_size, gt_size)
+
+            # 2. 生成 SR Bicubic (对 LR 进行双三次插值回到 GT 大小)
+            sr_bicubic = cv2.resize(
+                lr, 
+                (gt_size, gt_size), 
+                interpolation=cv2.INTER_CUBIC
             )
 
-            # filename加上切片序号
+            # 3. 定义文件名
             name_png = f"{base_name}_slice{slice_idx:03d}.png"
             name_txt = f"{base_name}_slice{slice_idx:03d}.txt"
 
-            lr_path = os.path.join(lr_dir, name_png)
-            gt_path = os.path.join(gt_dir, name_png)
-            prompt_path = os.path.join(prompt_dir, name_txt)
-
-            # 保存图像
-            cv2.imwrite(lr_path, lr)
-            cv2.imwrite(gt_path, gt)
+            # 4. 保存图像
+            cv2.imwrite(os.path.join(lr_dir, name_png), lr)
+            cv2.imwrite(os.path.join(gt_dir, name_png), gt)
+            cv2.imwrite(os.path.join(bicubic_dir, name_png), sr_bicubic)
             
-            # 生成空白的同名 txt 文件
-            with open(prompt_path, 'w', encoding="utf-8") as f:
-                pass # 写入空内容
+            # 5. 生成空白 txt
+            with open(os.path.join(prompt_dir, name_txt), 'w', encoding="utf-8") as f:
+                pass
 
 
-def main(
-    root_in,
-    save_dir,
-    lr_size=256,
-    gt_size=512,
-    seed=42
-):
+def main(root_in, save_dir, lr_size=256, gt_size=512, seed=42):
     print("Collecting NIfTI files...")
     all_files = get_all_nii(root_in)
     print(f"Total files: {len(all_files)}")
 
     train, val, test = split_dataset(all_files, seed)
 
-    print("Processing Train...")
-    save_split(
-        train,
-        save_dir,
-        "Tra",
-        lr_size,
-        gt_size
-    )
-
-    print("Processing Val...")
-    save_split(
-        val,
-        save_dir,
-        "Val",
-        lr_size,
-        gt_size
-    )
-
-    print("Processing Test...")
-    save_split(
-        test,
-        save_dir,
-        "Test",
-        lr_size,
-        gt_size
-    )
+    print("Processing Splits...")
+    save_split(train, save_dir, "Tra", lr_size, gt_size)
+    save_split(val, save_dir, "Val", lr_size, gt_size)
+    save_split(test, save_dir, "Test", lr_size, gt_size)
 
     print("Done!")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    
-    # 输入路径
-    parser.add_argument(
-        "--input_path",
-        type=str,
-        default="./rawdata/ACDC",
-        help='the path of original NIfTI dataset'
-    )
-    
-    # 输出保存路径
-    parser.add_argument(
-        "--save_dir", 
-        type=str, 
-        default='./dataset/ACDC', 
-        help='the save path of the processed dataset.'
-    )
-
-    parser.add_argument(
-        "--lr_size",
-        type=int,
-        default=256
-    )
-
-    parser.add_argument(
-        "--gt_size",
-        type=int,
-        default=512,
-        help='equivalent to hr_size in previous script'
-    )
+    parser.add_argument("--input_path", type=str, default="./rawdata/ACDC", help='Path of original NIfTI dataset')
+    parser.add_argument("--save_dir", type=str, default='./dataset/ACDC', help='Save path of the processed dataset.')
+    parser.add_argument("--lr_size", type=int, default=256)
+    parser.add_argument("--gt_size", type=int, default=512)
 
     args = parser.parse_args()
 

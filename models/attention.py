@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from typing import Any, Dict, List, Optional, Tuple
-
+import copy
+import math
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -23,6 +24,7 @@ from diffusers.models.activations import GEGLU, GELU, ApproximateGELU, FP32SiLU,
 from diffusers.models.attention_processor import Attention
 from diffusers.models.embeddings import SinusoidalPositionalEmbedding
 from diffusers.models.normalization import AdaLayerNorm, AdaLayerNormContinuous, AdaLayerNormZero, RMSNorm, SD35AdaLayerNormZeroX
+from models.layers import SRAdapter
 
 def _chunked_feed_forward(ff: nn.Module, hidden_states: torch.Tensor, chunk_dim: int, chunk_size: int):
     # "feed_forward_chunk_size" can be used to save memory
@@ -146,7 +148,7 @@ class FeedForwardControl(nn.Module):
         self.net.append(nn.Dropout(dropout))
         # project out
         self.net.append(nn.Linear(inner_dim, dim_out, bias=bias))
-        self.control_conv = zero_module(nn.Conv2d(inner_dim, inner_dim, 3, stride=1, padding=1, groups=inner_dim))
+        self.control_conv_ADD = zero_module(nn.Conv2d(inner_dim, inner_dim, 3, stride=1, padding=1, groups=inner_dim))
         # FF as used in Vision Transformer, MLP-Mixer, etc. have a final dropout
         if final_dropout:
             self.net.append(nn.Dropout(dropout))
@@ -163,7 +165,7 @@ class FeedForwardControl(nn.Module):
                 h = w = int(np.sqrt(N))
                 assert h * w == N
                 hidden_states_control = hidden_states_control_org.reshape(B, h, w, C).permute(0, 3, 1, 2)
-                hidden_states_control = self.control_conv(hidden_states_control)
+                hidden_states_control = self.control_conv_ADD(hidden_states_control)
                 hidden_states_control = hidden_states_control.reshape(B, C, N).permute(0, 2, 1)
                 hidden_states = hidden_states + 1.2 * hidden_states_control # TODO: add control signal, better change to 1.0 when training
                 hidden_states = torch.cat([hidden_states, hidden_states_control_org], dim=1)
@@ -189,7 +191,7 @@ class JointTransformerBlock(nn.Module):
             processing of `context` conditions.
     """
 
-    def __init__(self, dim, num_attention_heads, attention_head_dim, context_pre_only=False, qk_norm: Optional[str] = None, use_dual_attention: bool = False):
+    def __init__(self, scale, dim, num_attention_heads, attention_head_dim, context_pre_only=False, qk_norm: Optional[str] = None, use_dual_attention: bool = False):
         super().__init__()
         
         self.use_dual_attention = use_dual_attention
@@ -218,6 +220,7 @@ class JointTransformerBlock(nn.Module):
                 "The current PyTorch version does not support the `scaled_dot_product_attention` function."
             )
         self.attn = AttentionZero(
+            scale=scale,
             query_dim=dim,
             cross_attention_dim=None,
             added_kv_proj_dim=dim,
@@ -233,6 +236,7 @@ class JointTransformerBlock(nn.Module):
 
         if use_dual_attention:
             self.attn2 = AttentionZero(
+                scale=scale,
                 query_dim=dim,
                 cross_attention_dim=None,
                 added_kv_proj_dim=dim,
@@ -331,6 +335,7 @@ class JointTransformerBlock(nn.Module):
 
 class AttentionZero(Attention):
     def __init__(self,
+                 scale,
                  query_dim,
                  cross_attention_dim,
                  added_kv_proj_dim,
@@ -341,7 +346,7 @@ class AttentionZero(Attention):
                  bias,
                  processor,
                  qk_norm,
-                 eps):
+                 eps=1e-6):
         super(AttentionZero, self).__init__(
             query_dim=query_dim,
             cross_attention_dim=cross_attention_dim,
@@ -353,14 +358,35 @@ class AttentionZero(Attention):
             bias=bias,
             processor=processor,
             qk_norm=qk_norm,
-            eps=1e-6,)
-        self.to_q_control = zero_module(nn.Linear(self.query_dim, self.inner_dim, bias=self.use_bias))
-        self.to_k_control = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        self.to_v_control = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
-        self.to_out_control = nn.Linear(self.inner_dim, self.out_dim, bias=True)
-        self.to_out_control.weight.data.copy_(self.to_out[0].weight.data)
-        self.to_out_control.bias.data.copy_(self.to_out[0].bias.data)
-    
+            eps=eps,)
+        self.scale = scale
+        self.to_q_control_ADD1 = zero_module(nn.Linear(self.query_dim, self.inner_dim, bias=self.use_bias))
+        self.to_k_control_ADD1 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
+        self.to_v_control_ADD1 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
+        self.to_q_control_ADD2 = zero_module(nn.Linear(self.query_dim, self.inner_dim, bias=self.use_bias))
+        self.to_k_control_ADD2 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
+        self.to_v_control_ADD2 = zero_module(nn.Linear(self.cross_attention_dim, self.inner_kv_dim, bias=self.use_bias))
+        
+        self.norm_q_ADD = copy.deepcopy(self.norm_q)
+        self.norm_k_ADD = copy.deepcopy(self.norm_k)
+
+        self.to_out_control_ADD = nn.ModuleList([])
+        self.to_out_control_ADD.append(nn.Linear(self.inner_dim, self.out_dim, bias=True))
+        self.to_out_control_ADD.append(nn.Dropout(self.dropout))
+        # self.to_out_control_ADD[0].weight.data.copy_(self.to_out[0].weight.data)
+        # self.to_out_control_ADD[0].bias.data.copy_(self.to_out[0].bias.data)
+        self.to_out_control_ADD[0].load_state_dict(
+            self.to_out[0].state_dict()
+        )
+        
+        self.adapter_ADD = SRAdapter(
+            hidden_size=self.inner_dim,
+            scale=self.scale,
+            bottleneck_ratio=4,
+        )
+        
+        
+
 def zero_module(module):
     for p in module.parameters():
         nn.init.zeros_(p)
@@ -383,12 +409,12 @@ class JointAttnProcessor2_0:
         **kwargs,
     ) -> torch.FloatTensor:
 
-        residual = hidden_states
+        # residual = hidden_states
         
         batch_size = hidden_states.shape[0]
 
         hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        hidden_states_control_res = hidden_states_control
+        # hidden_states_control_res = hidden_states_control
 
         # `sample` projections.
         query = attn.to_q(hidden_states)
@@ -403,9 +429,9 @@ class JointAttnProcessor2_0:
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
             
         # `control` projections.
-        query_control = attn.to_q_control(attn.to_q(hidden_states_control))
-        key_control = attn.to_k_control(attn.to_k(hidden_states_control))
-        value_control = attn.to_v_control(attn.to_v(hidden_states_control))
+        query_control = attn.to_q_control_ADD1(attn.to_q(hidden_states_control))
+        key_control = attn.to_k_control_ADD1(attn.to_k(hidden_states_control))
+        value_control = attn.to_v_control_ADD1(attn.to_v(hidden_states_control))
 
         query_control = query_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key_control = key_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
@@ -417,7 +443,7 @@ class JointAttnProcessor2_0:
             query_control = attn.norm_q(query_control)
         if attn.norm_k is not None:
             key = attn.norm_k(key)
-            key_control = attn.norm_k(key)
+            key_control = attn.norm_k(key_control)
 
         if encoder_hidden_states is not None:
                 
@@ -434,11 +460,67 @@ class JointAttnProcessor2_0:
                 encoder_hidden_states_query_proj = attn.norm_added_q(encoder_hidden_states_query_proj)
             if attn.norm_added_k is not None:
                 encoder_hidden_states_key_proj = attn.norm_added_k(encoder_hidden_states_key_proj)
+                
+            control_query = torch.cat([query_control, encoder_hidden_states_query_proj], dim=2)
+            control_key = torch.cat([key_control, encoder_hidden_states_key_proj], dim=2)
+            control_value = torch.cat([value_control, encoder_hidden_states_value_proj], dim=2)
+            
+            control_hidden = F.scaled_dot_product_attention(
+                control_query,
+                control_key,
+                control_value,
+                dropout_p=0.0,
+                is_causal=False,
+            )
+            
+            Nc = query_control.shape[2]
+            control_hidden = control_hidden[:, :, :Nc]
+            control_hidden_flat = (
+                control_hidden.transpose(1,2)
+                .reshape(batch_size, Nc, attn.heads * head_dim)
+            )
+            
+            h = w = int(math.sqrt(Nc))
+            if h * w == Nc:
+                control_hidden_flat = attn.adapter_ADD(
+                    control_hidden_flat,
+                    h,
+                    w,
+                )
+                        
+            query_control = attn.to_q_control_ADD2(
+                control_hidden_flat
+            )
+            key_control = attn.to_k_control_ADD2(
+                control_hidden_flat
+            )
+            value_control = attn.to_v_control_ADD2(
+                control_hidden_flat
+            )
+            
+            query_control = query_control.view(
+                batch_size, Nc, attn.heads, head_dim
+            ).transpose(1,2)
 
-            # attention
-            query = torch.cat([query, query_control, encoder_hidden_states_query_proj], dim=2)
-            key = torch.cat([key, key_control, encoder_hidden_states_key_proj], dim=2)
-            value = torch.cat([value, value_control, encoder_hidden_states_value_proj], dim=2)
+            key_control = key_control.view(
+                batch_size, Nc, attn.heads, head_dim
+            ).transpose(1,2)
+
+            value_control = value_control.view(
+                batch_size, Nc, attn.heads, head_dim
+            ).transpose(1,2)
+            
+            query_control = attn.norm_q_ADD(query_control)
+            key_control = attn.norm_k_ADD(key_control)
+            
+            query = torch.cat([query, query_control], dim=2)
+            key = torch.cat([key, key_control], dim=2)
+            value = torch.cat([value, value_control], dim=2)
+
+            # # attention
+            # query = torch.cat([query, query_control, encoder_hidden_states_query_proj], dim=2)
+            # key = torch.cat([key, key_control, encoder_hidden_states_key_proj], dim=2)
+            # value = torch.cat([value, value_control, encoder_hidden_states_value_proj], dim=2)
         
         else :
             query = torch.cat([query, query_control], dim=2)
@@ -450,25 +532,24 @@ class JointAttnProcessor2_0:
         hidden_states = hidden_states.to(query.dtype)
 
         if encoder_hidden_states is not None:                
-            # Split the attention outputs.
-            hidden_states, encoder_hidden_states = (
-                hidden_states[:, : residual.shape[1]],
-                hidden_states[:, residual.shape[1] :],
-            )
+            # # Split the attention outputs.
+            # hidden_states, encoder_hidden_states = (
+            #     hidden_states[:, : residual.shape[1]],
+            #     hidden_states[:, residual.shape[1] :],
+            # )
             if not attn.context_pre_only:
                 encoder_hidden_states = attn.to_add_out(encoder_hidden_states)
 
 
         hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        # TODO
-        hidden_states_control = hidden_states_control + hidden_states_control_res
+        # hidden_states_control = hidden_states_control + hidden_states_control_res
 
         # linear proj
         hidden_states = attn.to_out[0](hidden_states)
         # dropout
         hidden_states = attn.to_out[1](hidden_states)
        
-        hidden_states_control = attn.to_out_control(hidden_states_control)
+        hidden_states_control = attn.to_out_control_ADD(hidden_states_control)
 
         hidden_states = torch.cat([hidden_states, hidden_states_control], dim=1)
 

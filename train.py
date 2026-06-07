@@ -40,13 +40,13 @@ from diffusers import (
     StableDiffusion3ControlNetPipeline,
     StableDiffusion3Pipeline,
 )
-from model_dit4sr_r1.transformer_sd3 import SD3Transformer2DModel
+from models.transformer_sd3 import SD3Transformer2DModel
 from diffusers.optimization import get_scheduler
 from diffusers.training_utils import compute_density_for_timestep_sampling, compute_loss_weighting_for_sd3, free_memory, cast_training_params
 from diffusers.utils import check_min_version, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 
-from dataloaders.paired_dataset_sd3_latent import PairedCaptionDataset
+from utils.paired_dataset_sd3_latent import PairedCaptionDataset
 
 
 # Will error if the minimal version of diffusers is not installed. Remove at your own risks.
@@ -392,7 +392,7 @@ def parse_args(input_args=None):
 
     parser.add_argument("--root_folders",  type=str , default='' )
     parser.add_argument("--null_text_ratio", type=float, default=0.5)
-    parser.add_argument('--trainable_modules', nargs='*', type=str, default=["control"])
+    parser.add_argument('--trainable_modules', nargs='*', type=str, default=["control", "ADD"])
     
     if input_args is not None:
         args = parser.parse_args(input_args)

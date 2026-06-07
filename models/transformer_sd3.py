@@ -32,7 +32,7 @@ from diffusers.utils import SAFETENSORS_WEIGHTS_NAME
 import safetensors
 
 
-from .attention import JointTransformerBlock
+from models.attention import JointTransformerBlock
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -77,6 +77,7 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
             int, ...
         ] = (),  # () for sd3.0; (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) for sd3.5
         qk_norm: Optional[str] = None,
+        scale: int =2,
     ):
         super().__init__()
         default_out_channels = in_channels
@@ -101,6 +102,7 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
         self.transformer_blocks = nn.ModuleList(
             [
                 JointTransformerBlock(
+                    scale = self.config.scale,
                     dim=self.inner_dim,
                     num_attention_heads=self.config.num_attention_heads,
                     attention_head_dim=self.config.attention_head_dim,

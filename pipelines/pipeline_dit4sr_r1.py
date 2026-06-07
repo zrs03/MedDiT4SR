@@ -29,7 +29,7 @@ from diffusers.models.autoencoders import AutoencoderKL
 # from diffusers.models.controlnet_sd3 import SD3ControlNetModel, SD3MultiControlNetModel
 # from diffusers.models.transformers import SD3Transformer2DModel
 # from model_SD3.controlnet_sd3 import SD3ControlNetModel, SD3MultiControlNetModel
-from model_dit4sr_r1.transformer_sd3 import SD3Transformer2DModel
+from models.transformer_sd3 import SD3Transformer2DModel
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils import (
     USE_PEFT_BACKEND,

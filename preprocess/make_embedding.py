@@ -185,8 +185,6 @@ parser.add_argument(
         default=77,
         help="Maximum sequence length to use with with the T5 text encoder",
     )
-parser.add_argument("--end_num", type=int, default=1)
-parser.add_argument("--start_num", type=int, default=1)
 args = parser.parse_args()
 
 tag_path = os.path.join(args.root_path, 'prompt')
@@ -252,12 +250,6 @@ def compute_text_embeddings(prompt, text_encoders, tokenizers):
         pooled_prompt_embeds = pooled_prompt_embeds
     return prompt_embeds, pooled_prompt_embeds
 
-# start_num = args.start_gpu * len(tag_lists)//args.all_gpu
-# end_num = (args.start_gpu+1) * len(tag_lists)//args.all_gpu
-start_num = args.start_num
-end_num = args.end_num
-
-print(f'===== process [{start_num}   {end_num}] =====')
 batch_size = 1
 total_tags = len(tag_lists)
 for i in tqdm(range(0, total_tags, batch_size)):
@@ -287,17 +279,3 @@ for i in tqdm(range(0, total_tags, batch_size)):
         torch.save(p_embeds.clone(), prompt_embeds_save_path)
         torch.save(p_pooled_embeds.clone(), pooled_prompt_embeds_save_path)
         print(f"Saved embeddings for {os.path.basename(prompt_embeds_save_path)}")
-        
-
-
-
-
-
-
-
-
-
-
-
-
-        
