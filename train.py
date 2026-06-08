@@ -25,6 +25,7 @@ from pathlib import Path
 
 import accelerate
 import torch
+import torchvision.transforms as transforms
 import transformers
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -37,17 +38,18 @@ import diffusers
 from diffusers import (
     AutoencoderKL,
     FlowMatchEulerDiscreteScheduler,
-    StableDiffusion3ControlNetPipeline,
     StableDiffusion3Pipeline,
 )
 from models.transformer_sd3 import SD3Transformer2DModel
 from diffusers.optimization import get_scheduler
-from diffusers.training_utils import compute_density_for_timestep_sampling, compute_loss_weighting_for_sd3, free_memory, cast_training_params
+from diffusers.training_utils import compute_density_for_timestep_sampling, compute_loss_weighting_for_sd3, free_memory, cast_training_params, EMAModel
 from diffusers.utils import check_min_version, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 
-from utils.paired_dataset_sd3_latent import PairedCaptionDataset
+from utils.paired_dataset_sd3_latent import TrainPairedCaptionDataset, ValPairedCaptionDataset
 
+# 引入 SSIM 评价指标
+from torchmetrics.image import StructuralSimilarityIndexMeasure
 
 # Will error if the minimal version of diffusers is not installed. Remove at your own risks.
 check_min_version("0.30.0.dev0")
@@ -279,32 +281,39 @@ def parse_args(input_args=None):
             " https://pytorch.org/docs/stable/generated/torch.optim.Optimizer.zero_grad.html"
         ),
     )
+    
+    # ------------------ 修改：统一的训练与验证集参数 ------------------
     parser.add_argument(
-        "--dataset_name",
+        "--tra_data_dir",
         type=str,
-        default='NOTHING',
-        help=(
-            "The name of the Dataset (from the HuggingFace hub) to train on (could be your own, possibly private,"
-            " dataset). It can also be a path pointing to a local copy of a dataset in your filesystem,"
-            " or to a folder containing files that 🤗 Datasets can understand."
-        ),
+        required=True,
+        help="A folder containing the training data."
     )
     parser.add_argument(
-        "--dataset_config_name",
-        type=str,
-        default=None,
-        help="The config of the Dataset, leave as None if there's only one config.",
+        "--val_data_dir", 
+        type=str, 
+        default=None, 
+        help="A folder containing the validation data."
     )
     parser.add_argument(
-        "--train_data_dir",
-        type=str,
-        default=None,
-        help=(
-            "A folder containing the training data. Folder contents must follow the structure described in"
-            " https://huggingface.co/docs/datasets/image_dataset#imagefolder. In particular, a `metadata.jsonl` file"
-            " must exist to provide the captions for the images. Ignored if `dataset_name` is specified."
-        ),
+        "--val_max_samples", 
+        type=int, 
+        default=10, 
+        help="Max number of samples to generate during each validation run."
     )
+    parser.add_argument(
+        "--use_ema", 
+        action="store_true", 
+        help="Whether to use Exponential Moving Average (EMA)."
+    )
+    parser.add_argument(
+        "--ema_decay", 
+        type=float, 
+        default=0.9999, 
+        help="EMA decay rate."
+    )
+    # ------------------------------------------------------------------
+
     parser.add_argument(
         "--image_column", type=str, default="image", help="The column of the dataset containing the target image."
     )
@@ -348,8 +357,6 @@ def parse_args(input_args=None):
         nargs="+",
         help=(
             "A set of prompts evaluated every `--validation_steps` and logged to `--report_to`."
-            " Provide either a matching number of `--validation_image`s, a single `--validation_image`"
-            " to be used with all prompts, or a single prompt that will be used with all `--validation_image`s."
         ),
     )
     parser.add_argument(
@@ -359,9 +366,7 @@ def parse_args(input_args=None):
         nargs="+",
         help=(
             "A set of paths to the controlnet conditioning image be evaluated every `--validation_steps`"
-            " and logged to `--report_to`. Provide either a matching number of `--validation_prompt`s, a"
-            " a single `--validation_prompt` to be used with all `--validation_image`s, or a single"
-            " `--validation_image` that will be used with all `--validation_prompt`s."
+            " and logged to `--report_to`."
         ),
     )
     parser.add_argument(
@@ -373,24 +378,26 @@ def parse_args(input_args=None):
     parser.add_argument(
         "--validation_steps",
         type=int,
-        default=100,
+        default=1000,
         help=(
-            "Run validation every X steps. Validation consists of running the prompt"
-            " `args.validation_prompt` multiple times: `args.num_validation_images`"
-            " and logging the images."
+            "Run validation every X steps. Validation consists of computing SSIM on validation set."
         ),
     )
+    parser.add_argument("--validation_num_inference_steps", type=int, default=20)
+    parser.add_argument("--validation_guidance_scale", type=float, default=7.0)
+    parser.add_argument("--negative_prompt", type=str, default="")
+    parser.add_argument("--start_point", type=str, choices=["lr", "noise"], default="noise")
+    parser.add_argument("--latent_tiled_size", type=int, default=64)
+    parser.add_argument("--latent_tiled_overlap", type=int, default=24)
     parser.add_argument(
         "--tracker_project_name",
         type=str,
         default="train_controlnet",
         help=(
-            "The `project_name` argument passed to Accelerator.init_trackers for"
-            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
+            "The `project_name` argument passed to Accelerator.init_trackers"
         ),
     )
 
-    parser.add_argument("--root_folders",  type=str , default='' )
     parser.add_argument("--null_text_ratio", type=float, default=0.5)
     parser.add_argument('--trainable_modules', nargs='*', type=str, default=["control", "ADD"])
     
@@ -399,32 +406,11 @@ def parse_args(input_args=None):
     else:
         args = parser.parse_args()
 
-    if args.dataset_name is None and args.train_data_dir is None:
-        raise ValueError("Specify either `--dataset_name` or `--train_data_dir`")
-
-    if args.dataset_name is not None and args.train_data_dir is not None:
-        raise ValueError("Specify only one of `--dataset_name` or `--train_data_dir`")
+    if args.tra_data_dir is None:
+        raise ValueError("Specify `--tra_data_dir`")
 
     if args.proportion_empty_prompts < 0 or args.proportion_empty_prompts > 1:
         raise ValueError("`--proportion_empty_prompts` must be in the range [0, 1].")
-
-    if args.validation_prompt is not None and args.validation_image is None:
-        raise ValueError("`--validation_image` must be set if `--validation_prompt` is set")
-
-    if args.validation_prompt is None and args.validation_image is not None:
-        raise ValueError("`--validation_prompt` must be set if `--validation_image` is set")
-
-    if (
-        args.validation_image is not None
-        and args.validation_prompt is not None
-        and len(args.validation_image) != 1
-        and len(args.validation_prompt) != 1
-        and len(args.validation_image) != len(args.validation_prompt)
-    ):
-        raise ValueError(
-            "Must provide either 1 `--validation_image`, 1 `--validation_prompt`,"
-            " or the same number of `--validation_prompt`s and `--validation_image`s"
-        )
 
     if args.resolution % 8 != 0:
         raise ValueError(
@@ -549,6 +535,7 @@ def encode_prompt(
     prompt_embeds = torch.cat([clip_prompt_embeds, t5_prompt_embed], dim=-2)
     # prompt_embeds = clip_prompt_embeds
 
+
     return prompt_embeds, pooled_prompt_embeds
 
 
@@ -619,6 +606,16 @@ def main(args):
     )
     noise_scheduler_copy = copy.deepcopy(noise_scheduler)
 
+    # VAE is only used for validation SSIM: decode predicted/GT latents to RGB images.
+    # We do not call any pipeline during validation.
+    vae = AutoencoderKL.from_pretrained(
+        args.pretrained_model_name_or_path,
+        subfolder="vae",
+        revision=args.revision,
+        variant=args.variant,
+    )
+    vae.requires_grad_(False)
+
     if args.transformer_model_name_or_path is not None:
         transformer = SD3Transformer2DModel.from_pretrained_local(
             args.transformer_model_name_or_path, subfolder="transformer", revision=args.revision, variant=args.variant
@@ -627,15 +624,14 @@ def main(args):
         transformer = SD3Transformer2DModel.from_pretrained_local(
             args.pretrained_model_name_or_path, subfolder="transformer", revision=args.revision, variant=args.variant
         )
+    # ---------------------------------------------------------------
 
     transformer.requires_grad_(False)
 
     # release the cross-attention part in the unet.
     for name, params in transformer.named_parameters():
-        # if name.endswith(tuple(args.trainable_modules)):
         if any(trainable_modules in name for trainable_modules in tuple(args.trainable_modules)):
             print(f'{name} in <transformer> will be optimized.' )
-            # for params in module.parameters():
             params.requires_grad = True
     
 
@@ -662,12 +658,13 @@ def main(args):
                     i -= 1
 
         def load_model_hook(models, input_dir):
-            # while len(models) > 0:
-                # pop models so that they are not loaded again
             model = models.pop()
-
-            load_model = SD3Transformer2DModel.from_pretrained(input_dir, subfolder="transformer") # , low_cpu_mem_usage=False, ignore_mismatched_sizes=True
-
+            load_model = SD3Transformer2DModel.from_pretrained(
+                input_dir, 
+                subfolder="transformer", 
+                low_cpu_mem_usage=False, 
+                ignore_mismatched_sizes=True
+            ) 
 
             # load diffusers style into model
             model.register_to_config(**load_model.config)
@@ -685,8 +682,7 @@ def main(args):
         " doing mixed precision training, copy of the weights should still be float32."
     )
 
-    # Enable TF32 for faster training on Ampere GPUs,
-    # cf https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices
+    # Enable TF32 for faster training on Ampere GPUs
     if args.allow_tf32:
         torch.backends.cuda.matmul.allow_tf32 = True
 
@@ -703,17 +699,12 @@ def main(args):
             raise ImportError(
                 "To use 8-bit Adam, please install the bitsandbytes library: `pip install bitsandbytes`."
             )
-
         optimizer_class = bnb.optim.AdamW8bit
     else:
         optimizer_class = torch.optim.AdamW
 
     # Optimizer creation
-    # params_to_optimize = controlnet.parameters()
-    # params_to_optimize = transformer.parameters()
     params_to_optimize = list(filter(lambda p: p.requires_grad, transformer.parameters()))
-    # transformer_parameters_with_lr = {"params": transformer_lora_parameters, "lr": args.learning_rate}
-    # params_to_optimize = [transformer_parameters_with_lr]
     optimizer = optimizer_class(
         params_to_optimize,
         lr=args.learning_rate,
@@ -723,15 +714,26 @@ def main(args):
     )
 
     # For mixed precision training we cast the text_encoder and vae weights to half-precision
-    # as these models are only used for inference, keeping weights in full precision is not required.
     weight_dtype = torch.float32
     if accelerator.mixed_precision == "fp16":
         weight_dtype = torch.float16
     elif accelerator.mixed_precision == "bf16":
         weight_dtype = torch.bfloat16
 
-    # Move vae, transformer and text_encoder to device and cast to weight_dtype
+    # Move transformer and VAE to device and cast to weight_dtype
     transformer.to(accelerator.device, dtype=weight_dtype)
+    vae.to(accelerator.device, dtype=weight_dtype)
+
+    # ------------------ 初始化 EMA ------------------
+    if args.use_ema:
+        ema_model = EMAModel(
+            transformer.parameters(),
+            decay=args.ema_decay,
+            model_cls=SD3Transformer2DModel,
+            model_config=transformer.config
+        )
+        ema_model.to(accelerator.device)
+    # -----------------------------------------------
 
     # Make sure the trainable params are in float32.
     if args.mixed_precision == "fp16":
@@ -739,9 +741,27 @@ def main(args):
         # only upcast trainable parameters (LoRA) into fp32
         cast_training_params(models, dtype=torch.float32)
 
-    train_dataset = PairedCaptionDataset(root_folder=args.root_folders, 
-                                         null_text_ratio=args.null_text_ratio,
-)
+    # ------------------ 数据集定义 ------------------
+    train_dataset = TrainPairedCaptionDataset(
+        root_folder=args.tra_data_dir, 
+        null_text_ratio=args.null_text_ratio,
+    )
+
+    if args.val_data_dir is not None:
+        val_dataset = ValPairedCaptionDataset(
+            root_folder=args.val_data_dir,
+            null_text_ratio=0.0 # 验证阶段不作 null text drop
+        )
+        # 截取最多 max_samples 个用于测试
+        max_samples = min(len(val_dataset), args.val_max_samples)
+        val_subset = torch.utils.data.Subset(val_dataset, range(max_samples))
+        val_dataloader = torch.utils.data.DataLoader(
+            val_subset,
+            shuffle=False,
+            batch_size=1, # 验证建议 bs=1 方便评价和出图
+            num_workers=0
+        )
+    # -----------------------------------------------
 
     def compute_text_embeddings(batch, text_encoders, tokenizers):
         with torch.no_grad():
@@ -792,12 +812,15 @@ def main(args):
     # The trackers initializes automatically on the main process.
     if accelerator.is_main_process:
         tracker_config = dict(vars(args))
-
-        # tensorboard cannot handle list types for config
-        tracker_config.pop("validation_prompt")
-        tracker_config.pop("validation_image")
-
+        tracker_config.pop("validation_prompt", None)
+        tracker_config.pop("validation_image", None)
         accelerator.init_trackers(args.tracker_project_name, config=tracker_config)
+
+    # ------------------ 初始化评价指标 ------------------
+    if accelerator.is_main_process:
+        ssim_metric = StructuralSimilarityIndexMeasure(data_range=1.0).to(accelerator.device)
+        best_ssim = -1.0
+    # ---------------------------------------------------
 
     # Train!
     total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
@@ -818,7 +841,6 @@ def main(args):
         if args.resume_from_checkpoint != "latest":
             path = os.path.basename(args.resume_from_checkpoint)
         else:
-            # Get the most recent checkpoint
             dirs = os.listdir(args.output_dir)
             dirs = [d for d in dirs if d.startswith("checkpoint")]
             dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
@@ -834,19 +856,10 @@ def main(args):
             accelerator.print(f"Resuming from checkpoint {path}")
             accelerator.load_state(os.path.join(args.output_dir, path))
             global_step = int(path.split("-")[1])
-
             initial_global_step = global_step
             first_epoch = global_step // num_update_steps_per_epoch
     else:
         initial_global_step = 0
-
-    progress_bar = tqdm(
-        range(0, args.max_train_steps),
-        initial=initial_global_step,
-        desc="Steps",
-        # Only show the progress bar once on each machine.
-        disable=not accelerator.is_local_main_process,
-    )
 
     def get_sigmas(timesteps, n_dim=4, dtype=torch.float32):
         sigmas = noise_scheduler_copy.sigmas.to(device=accelerator.device, dtype=dtype)
@@ -858,31 +871,101 @@ def main(args):
         while len(sigma.shape) < n_dim:
             sigma = sigma.unsqueeze(-1)
         return sigma
+
+    def decode_latents_to_images(latents):
+        """Decode SD3 latents to RGB tensors in [0, 1] for SSIM.
+
+        The dataset stores latents, not RGB images. Therefore validation SSIM must
+        decode both predicted latents and ground-truth latents with the VAE.
+        This function is the inverse of the usual SD3 latent normalization:
+            latent = (latent - shift_factor) * scaling_factor
+        """
+        latents = latents.to(device=accelerator.device, dtype=weight_dtype)
+
+        scaling_factor = getattr(vae.config, "scaling_factor", None)
+        shift_factor = getattr(vae.config, "shift_factor", None)
+
+        if scaling_factor is not None:
+            latents = latents / scaling_factor
+        if shift_factor is not None:
+            latents = latents + shift_factor
+
+        images = vae.decode(latents, return_dict=False)[0]
+        images = (images / 2 + 0.5).clamp(0, 1)
+        return images
+
+    def get_validation_timesteps(num_steps):
+        """Select evenly spaced scheduler timesteps, including first and last."""
+        timesteps = noise_scheduler_copy.timesteps.to(accelerator.device)
+        if num_steps is None or num_steps >= len(timesteps):
+            return timesteps
+        if num_steps <= 1:
+            return timesteps[-1:]
+        indices = torch.linspace(0, len(timesteps) - 1, steps=num_steps, device=accelerator.device).long()
+        return timesteps[indices]
+
+    def sample_latents_without_pipeline(
+        controlnet_image,
+        prompt_embeds,
+        pooled_prompt_embeds,
+        latent_shape_source,
+    ):
+        """Simple Euler flow-matching sampler that calls transformer directly.
+
+        This replaces validation-time pipeline inference. It uses the same custom
+        transformer call signature as training and returns predicted HR latents.
+        """
+        if args.start_point == "lr" and controlnet_image.shape == latent_shape_source.shape:
+            sample = controlnet_image.clone()
+        else:
+            sample = torch.randn_like(latent_shape_source)
+
+        sample_timesteps = get_validation_timesteps(args.validation_num_inference_steps)
+
+        for i, t in enumerate(sample_timesteps):
+            timestep = t.expand(sample.shape[0])
+            sigma = get_sigmas(timestep, n_dim=sample.ndim, dtype=sample.dtype)
+
+            pred_velocity = transformer(
+                hidden_states=sample,
+                controlnet_image=controlnet_image,
+                timestep=timestep,
+                encoder_hidden_states=prompt_embeds,
+                pooled_projections=pooled_prompt_embeds,
+                return_dict=False,
+            )[0]
+
+            if i + 1 < len(sample_timesteps):
+                next_timestep = sample_timesteps[i + 1].expand(sample.shape[0])
+                next_sigma = get_sigmas(next_timestep, n_dim=sample.ndim, dtype=sample.dtype)
+            else:
+                next_sigma = torch.zeros_like(sigma)
+
+            # x_{sigma_next} = x_sigma + (sigma_next - sigma) * v_theta(x_sigma, sigma)
+            dt = next_sigma - sigma
+            sample = sample + dt * pred_velocity
+
+        return sample
+
     free_memory()
 
-    image_logs = None
     for epoch in range(first_epoch, args.num_train_epochs):
+        
+        # ------------------ 修改：每个 Epoch 的进度条 ------------------
+        progress_bar = tqdm(
+            total=len(train_dataloader),
+            desc=f"Epoch {epoch}/{args.num_train_epochs}",
+            disable=not accelerator.is_local_main_process,
+        )
+        
         for step, batch in enumerate(train_dataloader):
             with accelerator.accumulate(transformer):
-                # Convert images to latent space
                 model_input = batch["pixel_values"].to(dtype=weight_dtype)
-                # with torch.no_grad():
-                #     model_input = vae.encode(pixel_values).latent_dist.sample()
-                #     model_input = (model_input - vae.config.shift_factor) * vae.config.scaling_factor
-                # controlnet(s) inference
                 controlnet_image = batch["conditioning_pixel_values"].to(dtype=weight_dtype)
-                # with torch.no_grad():
-                #     controlnet_image = vae.encode(controlnet_image).latent_dist.sample()
-                #     controlnet_image = (controlnet_image - vae.config.shift_factor)  * vae.config.scaling_factor
-                # image_embedding = controlnet_image.view(controlnet_image.shape[0], 16, -1)
-                # pad_tensor = torch.zeros(controlnet_image.shape[0], 77 - image_embedding.shape[1], 4096).to(image_embedding.device, dtype=weight_dtype)
-                # image_embedding = torch.cat([image_embedding, pad_tensor], dim=1)
 
-                # Sample noise that we'll add to the latents
                 noise = torch.randn_like(model_input)
                 bsz = model_input.shape[0]
-                # Sample a random timestep for each image
-                # for weighting schemes where we sample timesteps non-uniformly
+
                 u = compute_density_for_timestep_sampling(
                     weighting_scheme=args.weighting_scheme,
                     batch_size=bsz,
@@ -893,19 +976,12 @@ def main(args):
                 indices = (u * noise_scheduler_copy.config.num_train_timesteps).long()
                 timesteps = noise_scheduler_copy.timesteps[indices].to(device=model_input.device)
 
-                # Add noise according to flow matching.
-                # zt = (1 - texp) * x + texp * z1
                 sigmas = get_sigmas(timesteps, n_dim=model_input.ndim, dtype=model_input.dtype)
                 noisy_model_input = (1.0 - sigmas) * model_input + sigmas * noise
-                # input_model_input = torch.cat([noisy_model_input, controlnet_image], dim = 1)
 
-                # Get the text embedding for conditioning
-                # prompts = compute_text_embeddings(batch, text_encoders, tokenizers)
                 prompt_embeds = batch["prompt_embeds"].to(dtype=model_input.dtype)
                 pooled_prompt_embeds = batch["pooled_prompt_embeds"].to(dtype=model_input.dtype)
-                # prompt_embeds = torch.cat([prompt_embeds, image_embedding], dim=-2)
 
-                # Predict the noise residual
                 model_pred = transformer(
                     hidden_states=noisy_model_input,
                     controlnet_image=controlnet_image,
@@ -915,22 +991,16 @@ def main(args):
                     return_dict=False,
                 )[0]
 
-                # Follow: Section 5 of https://arxiv.org/abs/2206.00364.
-                # Preconditioning of the model outputs.
                 if args.precondition_outputs:
                     model_pred = model_pred * (-sigmas) + noisy_model_input
 
-                # these weighting schemes use a uniform timestep sampling
-                # and instead post-weight the loss
                 weighting = compute_loss_weighting_for_sd3(weighting_scheme=args.weighting_scheme, sigmas=sigmas)
 
-                # flow matching loss
                 if args.precondition_outputs:
                     target = model_input
                 else:
                     target = noise - model_input
 
-                # Compute regular loss.
                 loss = torch.mean(
                     (weighting.float() * (model_pred.float() - target.float()) ** 2).reshape(target.shape[0], -1),
                     1,
@@ -939,52 +1009,220 @@ def main(args):
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    # params_to_clip = controlnet.parameters()
                     params_to_clip = transformer.parameters()
                     accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+                
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=args.set_grads_to_none)
+                
+                # ------------------ 更新 EMA ------------------
+                if args.use_ema and accelerator.sync_gradients:
+                    ema_model.step(transformer.parameters())
+                # ---------------------------------------------
 
-            # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
                 progress_bar.update(1)
                 global_step += 1
 
                 if accelerator.is_main_process:
+                    # 1. 保存常规 Checkpoint
                     if global_step % args.checkpointing_steps == 0:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
                         if args.checkpoints_total_limit is not None:
                             checkpoints = os.listdir(args.output_dir)
                             checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
                             checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
 
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
                             if len(checkpoints) >= args.checkpoints_total_limit:
                                 num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
                                 removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, removing {len(removing_checkpoints)} checkpoints"
-                                )
-                                logger.info(f"removing checkpoints: {', '.join(removing_checkpoints)}")
-
                                 for removing_checkpoint in removing_checkpoints:
                                     removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
                                     shutil.rmtree(removing_checkpoint)
 
+                        # 在保存常规 Checkpoint 时同步保存 EMA 权重
+                        if args.use_ema:
+                            ema_model.store(transformer.parameters())
+                            ema_model.copy_to(transformer.parameters())
+                            
                         save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         accelerator.save_state(save_path)
                         logger.info(f"Saved state to {save_path}")
+                        
+                        if args.use_ema:
+                            ema_model.restore(transformer.parameters())
 
-                    # if args.validation_prompt is not None and global_step % args.validation_steps == 0:
-                    #     image_logs = log_validation(
-                    #         transformer,
-                    #         args,
-                    #         accelerator,
-                    #         weight_dtype,
-                    #         global_step,
-                    #     )
+                    # ======================================================================
+                    # 2. 验证阶段：不调用 pipeline，直接 transformer 采样 + VAE decode + SSIM
+                    # ======================================================================
+                    if args.val_data_dir is not None and global_step % args.validation_steps == 0:
+                        logger.info(f"Running validation at step {global_step}...")
+
+                        if args.use_ema:
+                            ema_model.store(transformer.parameters())
+                            ema_model.copy_to(transformer.parameters())
+
+                        transformer.eval()
+                        vae.eval()
+
+                        total_ssim = 0.0
+                        total_val_loss = 0.0
+                        num_val_batches = 0
+                        image_logs = []
+
+                        with torch.no_grad():
+                            for idx, val_batch in enumerate(val_dataloader):
+                                model_input = val_batch["pixel_values"].to(
+                                    accelerator.device, dtype=weight_dtype
+                                )
+                                controlnet_image = val_batch["conditioning_pixel_values"].to(
+                                    accelerator.device, dtype=weight_dtype
+                                )
+                                prompt_embeds = val_batch["prompt_embeds"].to(
+                                    accelerator.device, dtype=weight_dtype
+                                )
+                                pooled_prompt_embeds = val_batch["pooled_prompt_embeds"].to(
+                                    accelerator.device, dtype=weight_dtype
+                                )
+
+                                # ----------------------------------------------------------
+                                # 2.1 Validation loss: same objective as training, no backward
+                                # ----------------------------------------------------------
+                                noise = torch.randn_like(model_input)
+                                bsz = model_input.shape[0]
+
+                                u = compute_density_for_timestep_sampling(
+                                    weighting_scheme=args.weighting_scheme,
+                                    batch_size=bsz,
+                                    logit_mean=args.logit_mean,
+                                    logit_std=args.logit_std,
+                                    mode_scale=args.mode_scale,
+                                )
+                                indices = (u * noise_scheduler_copy.config.num_train_timesteps).long()
+                                timesteps = noise_scheduler_copy.timesteps[indices].to(device=model_input.device)
+
+                                sigmas = get_sigmas(timesteps, n_dim=model_input.ndim, dtype=model_input.dtype)
+                                noisy_model_input = (1.0 - sigmas) * model_input + sigmas * noise
+
+                                model_pred = transformer(
+                                    hidden_states=noisy_model_input,
+                                    controlnet_image=controlnet_image,
+                                    timestep=timesteps,
+                                    encoder_hidden_states=prompt_embeds,
+                                    pooled_projections=pooled_prompt_embeds,
+                                    return_dict=False,
+                                )[0]
+
+                                if args.precondition_outputs:
+                                    pred_for_loss = model_pred * (-sigmas) + noisy_model_input
+                                    target = model_input
+                                else:
+                                    pred_for_loss = model_pred
+                                    target = noise - model_input
+
+                                weighting = compute_loss_weighting_for_sd3(
+                                    weighting_scheme=args.weighting_scheme,
+                                    sigmas=sigmas,
+                                )
+
+                                val_loss = torch.mean(
+                                    (
+                                        weighting.float()
+                                        * (pred_for_loss.float() - target.float()) ** 2
+                                    ).reshape(target.shape[0], -1),
+                                    dim=1,
+                                ).mean()
+                                total_val_loss += val_loss.detach().item()
+
+                                # ----------------------------------------------------------
+                                # 2.2 SSIM: direct sampling without pipeline, then VAE decode
+                                # ----------------------------------------------------------
+                                pred_latents = sample_latents_without_pipeline(
+                                    controlnet_image=controlnet_image,
+                                    prompt_embeds=prompt_embeds,
+                                    pooled_prompt_embeds=pooled_prompt_embeds,
+                                    latent_shape_source=model_input,
+                                )
+
+                                pred_images = decode_latents_to_images(pred_latents)
+                                gt_images = decode_latents_to_images(model_input)
+
+                                if pred_images.shape[-2:] != gt_images.shape[-2:]:
+                                    gt_images = torch.nn.functional.interpolate(
+                                        gt_images,
+                                        size=pred_images.shape[-2:],
+                                        mode="bilinear",
+                                        align_corners=False,
+                                    )
+
+                                ssim_score = ssim_metric(
+                                    pred_images.float(),
+                                    gt_images.float(),
+                                ).item()
+                                total_ssim += ssim_score
+                                num_val_batches += 1
+
+                                if idx < 4:
+                                    image_logs.append({
+                                        "generated_image": pred_images[0].detach().float().cpu(),
+                                        "ground_truth": gt_images[0].detach().float().cpu(),
+                                        "ssim": ssim_score,
+                                    })
+
+                        avg_val_loss = total_val_loss / max(num_val_batches, 1)
+                        avg_ssim = total_ssim / max(num_val_batches, 1)
+
+                        logger.info(
+                            f"Step {global_step} - Validation loss: {avg_val_loss:.6f}, "
+                            f"Average SSIM: {avg_ssim:.4f}"
+                        )
+                        accelerator.log(
+                            {
+                                "val/loss": avg_val_loss,
+                                "val/ssim": avg_ssim,
+                            },
+                            step=global_step,
+                        )
+
+                        # 记录可视化图像
+                        for tracker in accelerator.trackers:
+                            if tracker.name == "tensorboard":
+                                for log_idx, log_data in enumerate(image_logs):
+                                    tracker.writer.add_images(
+                                        f"Val_Step_{global_step}/sample_{log_idx}",
+                                        torch.stack([
+                                            log_data["generated_image"],
+                                            log_data["ground_truth"],
+                                        ]),
+                                        global_step,
+                                    )
+                            elif tracker.name == "wandb":
+                                import wandb
+                                wandb_images = [
+                                    wandb.Image(
+                                        log_data["generated_image"].permute(1, 2, 0).numpy(),
+                                        caption=f"SSIM: {log_data['ssim']:.3f}",
+                                    )
+                                    for log_data in image_logs
+                                ]
+                                tracker.log({"Validation Generations": wandb_images}, step=global_step)
+
+                        # 依据 SSIM 决定是否保存最优模型
+                        if avg_ssim > best_ssim:
+                            best_ssim = avg_ssim
+                            logger.info(f"New best SSIM found: {best_ssim:.4f}! Saving best model...")
+                            best_model_path = os.path.join(args.output_dir, "best_model")
+                            if os.path.exists(best_model_path):
+                                shutil.rmtree(best_model_path)
+                            accelerator.unwrap_model(transformer).save_pretrained(
+                                os.path.join(best_model_path, "transformer")
+                            )
+
+                        transformer.train()
+
+                        if args.use_ema:
+                            ema_model.restore(transformer.parameters())
+                    # ======================================================================
 
             logs = {"loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
             progress_bar.set_postfix(**logs)
@@ -992,11 +1230,16 @@ def main(args):
 
             if global_step >= args.max_train_steps:
                 break
+        
+        # Epoch 结束，关闭进度条
+        progress_bar.close()
 
-    # Create the pipeline using using the trained modules and save it.
+        if global_step >= args.max_train_steps:
+            break
+
+    # 结束训练
     accelerator.wait_for_everyone()
     accelerator.end_training()
-
 
 if __name__ == "__main__":
     args = parse_args()
