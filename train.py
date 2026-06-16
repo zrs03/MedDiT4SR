@@ -37,6 +37,11 @@ from diffusers.utils.torch_utils import is_compiled_module
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 from torchvision.utils import save_image
 
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
 from models.transformer_sd3 import SD3Transformer2DModel
 from utils.paired_dataset_sd3_latent import TrainPairedCaptionDataset, ValPairedCaptionDataset
 
@@ -206,11 +211,24 @@ def main(args):
     if args.report_to == "wandb" and not is_wandb_available():
         raise ImportError("Please install wandb if you want to use wandb logging.")
 
+    log_file = os.path.join(args.output_dir, "train.log")
+
+    if accelerator.is_main_process:
+        os.makedirs(args.output_dir, exist_ok=True)
+
+    handlers = [logging.StreamHandler(sys.stdout)]
+
+    if accelerator.is_main_process:
+        handlers.append(logging.FileHandler(log_file, mode="a", encoding="utf-8"))
+
     logging.basicConfig(
         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
         datefmt="%m/%d/%Y %H:%M:%S",
         level=logging.INFO,
+        handlers=handlers,
+        force=True,
     )
+    
     logger.info(accelerator.state, main_process_only=False)
     if accelerator.is_local_main_process:
         transformers.utils.logging.set_verbosity_warning()
@@ -587,6 +605,119 @@ def main(args):
             aligned.append(img)
         return torch.cat([img[0].detach().float().cpu() for img in aligned], dim=-1)
 
+    def compute_residual_map(image_a, image_b):
+        """
+        Compute residual map between two images.
+        Input:
+            image_a, image_b: BCHW or CHW tensors in [0, 1]
+        Output:
+            residual_map: HxW numpy array (mean absolute error over channels)
+            stats: dict of MAE / MaxAE / RMSE
+        """
+        if image_a is None or image_b is None:
+            return None, None
+
+        if image_a.ndim == 4:
+            image_a = image_a[0]
+        if image_b.ndim == 4:
+            image_b = image_b[0]
+
+        image_a = image_a.detach().float().cpu()
+        image_b = image_b.detach().float().cpu()
+
+        if image_a.shape != image_b.shape:
+            raise ValueError(f"Residual map input shape mismatch: {image_a.shape} vs {image_b.shape}")
+
+        diff = image_a - image_b
+        abs_diff = diff.abs()
+
+        # H x W
+        residual_map = abs_diff.mean(dim=0).numpy()
+
+        stats = {
+            "mae": abs_diff.mean().item(),
+            "max_ae": abs_diff.max().item(),
+            "rmse": torch.sqrt((diff ** 2).mean()).item(),
+        }
+        return residual_map, stats
+
+    def save_single_residual_map(residual_map, stats, save_path, title, cmap="inferno", vmin=0.0, vmax=None):
+        """
+        Save a single residual heatmap with numeric colorbar.
+        """
+        if residual_map is None:
+            return
+
+        if vmax is None:
+            vmax = float(np.max(residual_map))
+            if vmax <= 0:
+                vmax = 1e-8
+
+        fig, ax = plt.subplots(figsize=(6, 5), dpi=150)
+        im = ax.imshow(residual_map, cmap=cmap, vmin=vmin, vmax=vmax)
+        ax.set_title(
+            f"{title}\nMAE={stats['mae']:.6f}, RMSE={stats['rmse']:.6f}, MaxAE={stats['max_ae']:.6f}",
+            fontsize=10
+        )
+        ax.axis("off")
+
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.set_label("Mean Absolute Error", rotation=90)
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+
+    def save_dual_residual_maps(
+        residual_map_1,
+        stats_1,
+        title_1,
+        residual_map_2,
+        stats_2,
+        title_2,
+        save_path,
+        cmap="inferno",
+    ):
+        """
+        Save two residual heatmaps in one figure, each with its own numeric colorbar.
+        """
+        if residual_map_1 is None and residual_map_2 is None:
+            return
+
+        vmax_candidates = []
+        if residual_map_1 is not None:
+            vmax_candidates.append(float(np.max(residual_map_1)))
+        if residual_map_2 is not None:
+            vmax_candidates.append(float(np.max(residual_map_2)))
+        vmax = max(vmax_candidates) if len(vmax_candidates) > 0 else 1e-8
+        if vmax <= 0:
+            vmax = 1e-8
+
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=150)
+
+        entries = [
+            (axes[0], residual_map_1, stats_1, title_1),
+            (axes[1], residual_map_2, stats_2, title_2),
+        ]
+
+        for ax, residual_map, stats, title in entries:
+            if residual_map is None:
+                ax.axis("off")
+                continue
+
+            im = ax.imshow(residual_map, cmap=cmap, vmin=0.0, vmax=vmax)
+            ax.set_title(
+                f"{title}\nMAE={stats['mae']:.6f}, RMSE={stats['rmse']:.6f}, MaxAE={stats['max_ae']:.6f}",
+                fontsize=10
+            )
+            ax.axis("off")
+            cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            cbar.set_label("Mean Absolute Error", rotation=90)
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+
     def run_validation_and_save_png(epoch_number: int, save_png: bool):
         if val_dataloader is None:
             return None, None
@@ -656,13 +787,61 @@ def main(args):
                     if bicubic_images is not None:
                         bicubic_path = os.path.join(vis_dir, f"sample_{idx:03d}_bicubic.png")
                         save_image(bicubic_images[0].detach().float().cpu(), bicubic_path)
+
                     if lr_images is not None:
                         lr_path = os.path.join(vis_dir, f"sample_{idx:03d}_lr.png")
                         save_image(lr_images[0].detach().float().cpu(), lr_path)
+
                     if comparison is not None:
                         cmp_path = os.path.join(vis_dir, f"sample_{idx:03d}_lr_bicubic_pred_gt.png")
                         save_image(comparison, cmp_path)
                         saved_images.append((comparison, ssim_score))
+
+                    # -----------------------------
+                    # Save residual maps:
+                    # 1) sr_bicubic vs gt
+                    # 2) pred vs gt
+                    # with numeric colorbars
+                    # -----------------------------
+                    bicubic_residual_map, bicubic_stats = compute_residual_map(bicubic_images, gt_images)
+                    pred_residual_map, pred_stats = compute_residual_map(pred_images, gt_images)
+
+                    # individual residual maps
+                    if bicubic_residual_map is not None:
+                        bicubic_residual_path = os.path.join(
+                            vis_dir, f"sample_{idx:03d}_residual_bicubic_vs_gt.png"
+                        )
+                        save_single_residual_map(
+                            bicubic_residual_map,
+                            bicubic_stats,
+                            bicubic_residual_path,
+                            title="Residual Map: SR Bicubic vs GT",
+                        )
+
+                    if pred_residual_map is not None:
+                        pred_residual_path = os.path.join(
+                            vis_dir, f"sample_{idx:03d}_residual_pred_vs_gt.png"
+                        )
+                        save_single_residual_map(
+                            pred_residual_map,
+                            pred_stats,
+                            pred_residual_path,
+                            title="Residual Map: Prediction vs GT",
+                        )
+
+                    # combined residual figure
+                    combined_residual_path = os.path.join(
+                        vis_dir, f"sample_{idx:03d}_residual_maps.png"
+                    )
+                    save_dual_residual_maps(
+                        bicubic_residual_map,
+                        bicubic_stats,
+                        "SR Bicubic vs GT",
+                        pred_residual_map,
+                        pred_stats,
+                        "Prediction vs GT",
+                        combined_residual_path,
+                    )
 
         avg_val_loss = total_val_loss / max(num_val_batches, 1)
         avg_ssim = total_ssim / max(num_val_batches, 1)

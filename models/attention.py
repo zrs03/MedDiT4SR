@@ -24,7 +24,8 @@ from diffusers.models.activations import GEGLU, GELU, ApproximateGELU, FP32SiLU,
 from diffusers.models.attention_processor import Attention
 from diffusers.models.embeddings import SinusoidalPositionalEmbedding
 from diffusers.models.normalization import AdaLayerNorm, AdaLayerNormContinuous, AdaLayerNormZero, RMSNorm, SD35AdaLayerNormZeroX
-from models.layers import SRAdapter
+from models.layers import SRAdapter, SemanticAlignmentRefiner
+from utils.zero_module import zero_module
 
 def _chunked_feed_forward(ff: nn.Module, hidden_states: torch.Tensor, chunk_dim: int, chunk_size: int):
     # "feed_forward_chunk_size" can be used to save memory
@@ -148,27 +149,56 @@ class FeedForwardControl(nn.Module):
         self.net.append(nn.Dropout(dropout))
         # project out
         self.net.append(nn.Linear(inner_dim, dim_out, bias=bias))
-        self.control_conv_ADD = zero_module(nn.Conv2d(inner_dim, inner_dim, 3, stride=1, padding=1, groups=inner_dim))
+        
+        self.semantic_refiner_ADD = SemanticAlignmentRefiner(
+            lr_dim=inner_dim,       # 6144
+            text_dim=dim,           # 1536
+            zero_conv_kernel_size=3,
+            zero_conv_depthwise=True,
+        )
+        
         # FF as used in Vision Transformer, MLP-Mixer, etc. have a final dropout
         if final_dropout:
             self.net.append(nn.Dropout(dropout))
 
-    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        prompt_emb: torch.Tensor = None,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
         if len(args) > 0 or kwargs.get("scale", None) is not None:
-            deprecation_message = "The `scale` argument is deprecated and will be ignored. Please remove it, as passing it will raise an error in the future. `scale` should directly be passed while calling the underlying pipeline component i.e., via `cross_attention_kwargs`."
+            deprecation_message = (
+                "The `scale` argument is deprecated and will be ignored. "
+                "Please remove it, as passing it will raise an error in the future."
+            )
             deprecate("scale", "1.0.0", deprecation_message)
+
         for i, module in enumerate(self.net):
             hidden_states = module(hidden_states)
+
             if i == 1:
+                if prompt_emb is None:
+                    raise ValueError(
+                        "`prompt_emb` must be provided when using SemanticAlignmentRefiner."
+                    )
+
                 hidden_states, hidden_states_control_org = hidden_states.chunk(2, dim=1)
+
                 B, N, C = hidden_states.shape
                 h = w = int(np.sqrt(N))
                 assert h * w == N
-                hidden_states_control = hidden_states_control_org.reshape(B, h, w, C).permute(0, 3, 1, 2)
-                hidden_states_control = self.control_conv_ADD(hidden_states_control)
-                hidden_states_control = hidden_states_control.reshape(B, C, N).permute(0, 2, 1)
-                hidden_states = hidden_states + 1.2 * hidden_states_control # TODO: add control signal, better change to 1.0 when training
+
+                control = self.semantic_refiner_ADD(
+                    lr_feat=hidden_states_control_org,
+                    prompt_emb=prompt_emb,
+                    hw=(h, w),
+                )
+
+                hidden_states = hidden_states + 1.0 * control
                 hidden_states = torch.cat([hidden_states, hidden_states_control_org], dim=1)
+
         return hidden_states
 
 
@@ -305,10 +335,15 @@ class JointTransformerBlock(nn.Module):
         norm_hidden_states = self.norm2(hidden_states)
         norm_hidden_states = norm_hidden_states * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
         if self._chunk_size is not None:
-            # "feed_forward_chunk_size" can be used to save memory
-            ff_output = _chunked_feed_forward(self.ff, norm_hidden_states, self._chunk_dim, self._chunk_size)
+            raise NotImplementedError(
+                "Feed-forward chunking is not supported when using SemanticAlignmentRefiner, "
+                "because prompt_emb must be passed into FeedForwardControl."
+            )
         else:
-            ff_output = self.ff(norm_hidden_states)
+            ff_output = self.ff(
+                norm_hidden_states,
+                prompt_emb=norm_encoder_hidden_states,
+            )
         ff_output = gate_mlp.unsqueeze(1) * ff_output
 
         hidden_states = hidden_states + ff_output
@@ -376,16 +411,11 @@ class AttentionZero(Attention):
         
         self.adapter_ADD = SRAdapter(
             hidden_size=self.inner_dim,
+            context_dim=self.inner_dim,
             scale=self.scale,
             bottleneck_ratio=4,
         )
         
-        
-
-def zero_module(module):
-    for p in module.parameters():
-        nn.init.zeros_(p)
-    return module
     
 class JointAttnProcessor2_0:
     """Attention processor used typically in processing the SD3-like self-attention projections."""
@@ -424,7 +454,10 @@ class JointAttnProcessor2_0:
 
         res = hidden_states_control
         if h * w == Nc:
-            res = attn.adapter_ADD(res)
+            res = attn.adapter_ADD(
+                hidden_states_control,
+                encoder_hidden_states=encoder_hidden_states,
+            )
 
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
@@ -488,6 +521,7 @@ class JointAttnProcessor2_0:
 
 
         hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
+        hidden_states_control = hidden_states_control + res
 
         # linear proj
         hidden_states = attn.to_out[0](hidden_states)
