@@ -411,7 +411,6 @@ class AttentionZero(Attention):
         
         self.adapter_ADD = SRAdapter(
             hidden_size=self.inner_dim,
-            context_dim=self.inner_dim,
             scale=self.scale,
             bottleneck_ratio=4,
         )
@@ -456,7 +455,6 @@ class JointAttnProcessor2_0:
         if h * w == Nc:
             res = attn.adapter_ADD(
                 hidden_states_control,
-                encoder_hidden_states=encoder_hidden_states,
             )
 
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
