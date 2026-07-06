@@ -26,14 +26,11 @@ class BasePairedCaptionDataset(data.Dataset):
 
         self.latent_lr_list = sorted(glob.glob(os.path.join(latent_lr_path, "*.pt")))
         self.latent_gt_list = sorted(glob.glob(os.path.join(latent_gt_path, "*.pt")))
-        self.prompt_embeds_path_list = sorted(glob.glob(os.path.join(prompt_embeds_path, "*.pt")))
-        self.pooled_prompt_embeds_path_list = sorted(glob.glob(os.path.join(pooled_prompt_embeds_path, "*.pt")))
-
-        self.null_pooled_prompt_embeds_path = os.path.join(
-            pooled_prompt_embeds_path, "NULL_pooled_prompt_embeds.pt"
+        self.prompt_embeds_path_list = sorted(
+            glob.glob(os.path.join(prompt_embeds_path, "*.pt"))
         )
-        self.null_prompt_embeds_path = os.path.join(
-            prompt_embeds_path, "NULL_prompt_embeds.pt"
+        self.pooled_prompt_embeds_path_list = sorted(
+            glob.glob(os.path.join(pooled_prompt_embeds_path, "*.pt"))
         )
 
         self.image_transform = transforms.ToTensor()
@@ -47,15 +44,19 @@ class BasePairedCaptionDataset(data.Dataset):
         sr_bicubic = self._load_image(self.sr_bicubic_list[index])
         gt = self._load_image(self.gt_list[index])
 
-        gt_latent = torch.load(self.latent_gt_list[index])
         lr_latent = torch.load(self.latent_lr_list[index])
+        gt_latent = torch.load(self.latent_gt_list[index])
 
+        # 正常读取 prompt embedding
+        prompt_embeds = torch.load(self.prompt_embeds_path_list[index])
+        pooled_prompt_embeds = torch.load(
+            self.pooled_prompt_embeds_path_list[index]
+        )
+
+        # 随机使用 Null Prompt（全零）
         if self.null_text_ratio > 0 and random.random() < self.null_text_ratio:
-            prompt_embeds = torch.load(self.null_prompt_embeds_path)
-            pooled_prompt_embeds = torch.load(self.null_pooled_prompt_embeds_path)
-        else:
-            prompt_embeds = torch.load(self.prompt_embeds_path_list[index])
-            pooled_prompt_embeds = torch.load(self.pooled_prompt_embeds_path_list[index])
+            prompt_embeds = torch.zeros_like(prompt_embeds)
+            pooled_prompt_embeds = torch.zeros_like(pooled_prompt_embeds)
 
         return {
             "lr": lr,
@@ -75,11 +76,6 @@ class TrainPairedCaptionDataset(BasePairedCaptionDataset):
     def __init__(self, root_folder, null_text_ratio=0.2):
         super().__init__(root_folder, null_text_ratio)
 
-        if self.null_prompt_embeds_path in self.prompt_embeds_path_list:
-            self.prompt_embeds_path_list.remove(self.null_prompt_embeds_path)
-        if self.null_pooled_prompt_embeds_path in self.pooled_prompt_embeds_path_list:
-            self.pooled_prompt_embeds_path_list.remove(self.null_pooled_prompt_embeds_path)
-
         assert len(self.latent_lr_list) == len(self.latent_gt_list)
         assert len(self.latent_lr_list) == len(self.prompt_embeds_path_list)
         assert len(self.latent_lr_list) == len(self.pooled_prompt_embeds_path_list)
@@ -91,7 +87,7 @@ class TrainPairedCaptionDataset(BasePairedCaptionDataset):
 
 class ValPairedCaptionDataset(BasePairedCaptionDataset):
     def __init__(self, root_folder, null_text_ratio=0.0):
-        super().__init__(root_folder, null_text_ratio=null_text_ratio)
+        super().__init__(root_folder, null_text_ratio)
 
         assert len(self.latent_lr_list) == len(self.latent_gt_list)
         assert len(self.latent_lr_list) == len(self.prompt_embeds_path_list)
