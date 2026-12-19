@@ -40,17 +40,29 @@ class BasePairedCaptionDataset(data.Dataset):
         return self.image_transform(image)
 
     def __getitem__(self, index):
+        
         lr = self._load_image(self.lr_list[index])
         sr_bicubic = self._load_image(self.sr_bicubic_list[index])
         gt = self._load_image(self.gt_list[index])
 
-        lr_latent = torch.load(self.latent_lr_list[index])
-        gt_latent = torch.load(self.latent_gt_list[index])
+        lr_latent = torch.load(
+            self.latent_lr_list[index],
+            map_location="cpu"
+        )
 
-        # 正常读取 prompt embedding
-        prompt_embeds = torch.load(self.prompt_embeds_path_list[index])
+        gt_latent = torch.load(
+            self.latent_gt_list[index],
+            map_location="cpu"
+        )
+
+        prompt_embeds = torch.load(
+            self.prompt_embeds_path_list[index],
+            map_location="cpu"
+        )
+
         pooled_prompt_embeds = torch.load(
-            self.pooled_prompt_embeds_path_list[index]
+            self.pooled_prompt_embeds_path_list[index],
+            map_location="cpu"
         )
 
         # 随机使用 Null Prompt（全零）

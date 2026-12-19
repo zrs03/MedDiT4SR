@@ -1,4 +1,4 @@
-name: dit4sr
+name: meddit4sr
 channels:
   - defaults
   - https://repo.anaconda.com/pkgs/main

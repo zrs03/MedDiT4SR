@@ -18,7 +18,7 @@ from diffusers import (
 )
 from transformers import CLIPTokenizer, PretrainedConfig, T5TokenizerFast
 
-from pipelines.pipeline_dit4sr_r1 import StableDiffusion3ControlNetPipeline
+from pipelines.pipeline import StableDiffusion3ControlNetPipeline
 from utils.wavelet_color_fix import wavelet_color_fix, adain_color_fix
 
 from torchvision import transforms
