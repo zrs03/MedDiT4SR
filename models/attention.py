@@ -24,8 +24,6 @@ from diffusers.models.activations import GEGLU, GELU, ApproximateGELU, FP32SiLU,
 from diffusers.models.attention_processor import Attention
 from diffusers.models.embeddings import SinusoidalPositionalEmbedding
 from diffusers.models.normalization import AdaLayerNorm, AdaLayerNormContinuous, AdaLayerNormZero, RMSNorm, SD35AdaLayerNormZeroX
-from models.layers import SRAdapter, SemanticAlignmentRefiner
-from utils.zero_module import zero_module
 
 def _chunked_feed_forward(ff: nn.Module, hidden_states: torch.Tensor, chunk_dim: int, chunk_size: int):
     # "feed_forward_chunk_size" can be used to save memory
@@ -150,13 +148,6 @@ class FeedForwardControl(nn.Module):
         # project out
         self.net.append(nn.Linear(inner_dim, dim_out, bias=bias))
         
-        self.semantic_refiner_ADD = SemanticAlignmentRefiner(
-            lr_dim=inner_dim,       # 6144
-            text_dim=dim,           # 1536
-            zero_conv_kernel_size=3,
-            zero_conv_depthwise=True,
-        )
-        
         # FF as used in Vision Transformer, MLP-Mixer, etc. have a final dropout
         if final_dropout:
             self.net.append(nn.Dropout(dropout))
@@ -164,7 +155,6 @@ class FeedForwardControl(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        prompt_emb: torch.Tensor = None,
         *args,
         **kwargs,
     ) -> torch.Tensor:
@@ -175,29 +165,8 @@ class FeedForwardControl(nn.Module):
             )
             deprecate("scale", "1.0.0", deprecation_message)
 
-        for i, module in enumerate(self.net):
+        for module in self.net:
             hidden_states = module(hidden_states)
-
-            if i == 1:
-                if prompt_emb is None:
-                    raise ValueError(
-                        "`prompt_emb` must be provided when using SemanticAlignmentRefiner."
-                    )
-
-                hidden_states, hidden_states_control_org = hidden_states.chunk(2, dim=1)
-
-                B, N, C = hidden_states.shape
-                h = w = int(np.sqrt(N))
-                assert h * w == N
-
-                control = self.semantic_refiner_ADD(
-                    lr_feat=hidden_states_control_org,
-                    prompt_emb=prompt_emb,
-                    hw=(h, w),
-                )
-
-                hidden_states = hidden_states + 1.0 * control
-                hidden_states = torch.cat([hidden_states, hidden_states_control_org], dim=1)
 
         return hidden_states
 
@@ -335,15 +304,9 @@ class JointTransformerBlock(nn.Module):
         norm_hidden_states = self.norm2(hidden_states)
         norm_hidden_states = norm_hidden_states * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
         if self._chunk_size is not None:
-            raise NotImplementedError(
-                "Feed-forward chunking is not supported when using SemanticAlignmentRefiner, "
-                "because prompt_emb must be passed into FeedForwardControl."
-            )
+            ff_output = _chunked_feed_forward(self.ff, norm_hidden_states, self._chunk_dim, self._chunk_size)
         else:
-            ff_output = self.ff(
-                norm_hidden_states,
-                prompt_emb=norm_encoder_hidden_states,
-            )
+            ff_output = self.ff(norm_hidden_states)
         ff_output = gate_mlp.unsqueeze(1) * ff_output
 
         hidden_states = hidden_states + ff_output
@@ -395,26 +358,6 @@ class AttentionZero(Attention):
             qk_norm=qk_norm,
             eps=eps,)
         self.scale = scale
-        self.to_q_control_ADD = copy.deepcopy(self.to_q)
-        self.to_k_control_ADD = copy.deepcopy(self.to_k)
-        self.to_v_control_ADD = copy.deepcopy(self.to_v)
-
-        # self.norm_q_ADD = copy.deepcopy(self.norm_q)
-        # self.norm_k_ADD = copy.deepcopy(self.norm_k)
-
-        self.to_out_control_ADD = nn.ModuleList([])
-        self.to_out_control_ADD.append(nn.Linear(self.inner_dim, self.out_dim, bias=True))
-        self.to_out_control_ADD.append(nn.Dropout(self.dropout))
-        self.to_out_control_ADD[0].load_state_dict(
-            self.to_out[0].state_dict()
-        )
-        
-        self.adapter_ADD = SRAdapter(
-            hidden_size=self.inner_dim,
-            scale=self.scale,
-            bottleneck_ratio=4,
-        )
-        
     
 class JointAttnProcessor2_0:
     """Attention processor used typically in processing the SD3-like self-attention projections."""
@@ -433,105 +376,43 @@ class JointAttnProcessor2_0:
         **kwargs,
     ) -> torch.FloatTensor:
 
-        # residual = hidden_states
-        
         batch_size = hidden_states.shape[0]
-
-        hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        # hidden_states_control_res = hidden_states_control
-
-        # `sample` projections.
         query = attn.to_q(hidden_states)
         key = attn.to_k(hidden_states)
         value = attn.to_v(hidden_states)
-
         inner_dim = key.shape[-1]
         head_dim = inner_dim // attn.heads
-        
-        Nc = hidden_states_control.shape[1]  # token 数 N，不是 C
-        h = w = int(math.sqrt(Nc))
-
-        res = hidden_states_control
-        if h * w == Nc:
-            res = attn.adapter_ADD(
-                hidden_states_control,
-            )
-
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-        
-        # `control` projections.
-        query_control = attn.to_q_control_ADD(hidden_states_control)
-        key_control = attn.to_k_control_ADD(hidden_states_control)
-        value_control = attn.to_v_control_ADD(hidden_states_control)
-
-        query_control = query_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-        key_control = key_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-        value_control = value_control.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-       
-
         if attn.norm_q is not None:
             query = attn.norm_q(query)
-            query_control = attn.norm_q(query_control)
         if attn.norm_k is not None:
             key = attn.norm_k(key)
-            key_control = attn.norm_k(key_control)
-            
+
         if encoder_hidden_states is not None:
-                
-            # `context` projections.
-            encoder_hidden_states_query_proj = attn.add_q_proj(encoder_hidden_states)
-            encoder_hidden_states_key_proj = attn.add_k_proj(encoder_hidden_states)
-            encoder_hidden_states_value_proj = attn.add_v_proj(encoder_hidden_states)
-
-            encoder_hidden_states_query_proj = encoder_hidden_states_query_proj.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-            encoder_hidden_states_key_proj = encoder_hidden_states_key_proj.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-            encoder_hidden_states_value_proj = encoder_hidden_states_value_proj.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
-
+            context_q = attn.add_q_proj(encoder_hidden_states)
+            context_k = attn.add_k_proj(encoder_hidden_states)
+            context_v = attn.add_v_proj(encoder_hidden_states)
+            context_q = context_q.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+            context_k = context_k.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+            context_v = context_v.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
             if attn.norm_added_q is not None:
-                encoder_hidden_states_query_proj = attn.norm_added_q(encoder_hidden_states_query_proj)
+                context_q = attn.norm_added_q(context_q)
             if attn.norm_added_k is not None:
-                encoder_hidden_states_key_proj = attn.norm_added_k(encoder_hidden_states_key_proj)
+                context_k = attn.norm_added_k(context_k)
+            query = torch.cat((query, context_q), dim=2)
+            key = torch.cat((key, context_k), dim=2)
+            value = torch.cat((value, context_v), dim=2)
 
-            # attention
-            query = torch.cat([query, query_control, encoder_hidden_states_query_proj], dim=2)
-            key = torch.cat([key, key_control, encoder_hidden_states_key_proj], dim=2)
-            value = torch.cat([value, value_control, encoder_hidden_states_value_proj], dim=2)
-        
-        else :
-            query = torch.cat([query, query_control], dim=2)
-            key = torch.cat([key, key_control], dim=2)
-            value = torch.cat([value, value_control], dim=2)
-    
-        hidden_states = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False)
-        hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
-        hidden_states = hidden_states.to(query.dtype)
-
-        if encoder_hidden_states is not None:                
-            # Split the attention outputs.
-            hidden_states, encoder_hidden_states = (
-                hidden_states[:, : 2 * res.shape[1]],
-                hidden_states[:, 2 * res.shape[1] :],
-            )
-            if not attn.context_pre_only:
-                encoder_hidden_states = attn.to_add_out(encoder_hidden_states)
-
-
-        hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        hidden_states_control = hidden_states_control + res
-
-        # linear proj
-        hidden_states = attn.to_out[0](hidden_states)
-        # dropout
-        hidden_states = attn.to_out[1](hidden_states)
-       
-        hidden_states_control = attn.to_out_control_ADD[0](hidden_states_control)
-        hidden_states_control = attn.to_out_control_ADD[1](hidden_states_control)
-
-        hidden_states = torch.cat([hidden_states, hidden_states_control], dim=1)
-
+        output = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+        )
+        output = output.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim).to(hidden_states.dtype)
         if encoder_hidden_states is not None:
-            return hidden_states, encoder_hidden_states
-        else :
-            return hidden_states
+            hidden_output, context_output = output.split((hidden_states.shape[1], encoder_hidden_states.shape[1]), dim=1)
+            hidden_output = attn.to_out[1](attn.to_out[0](hidden_output))
+            if not attn.context_pre_only:
+                context_output = attn.to_add_out(context_output)
+            return hidden_output, context_output
+        return attn.to_out[1](attn.to_out[0](output))

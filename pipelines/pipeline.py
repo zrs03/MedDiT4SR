@@ -760,6 +760,7 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
         timesteps: List[int] = None,
         guidance_scale: float = 7.0,
         control_image: PipelineImageInput = None,
+        controlnet_conditioning_scale: float = 1.0,
         negative_prompt: Optional[Union[str, List[str]]] = None,
         negative_prompt_2: Optional[Union[str, List[str]]] = None,
         negative_prompt_3: Optional[Union[str, List[str]]] = None,
@@ -1020,6 +1021,9 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
             else:
                 print(f"[Tiled Latent]: the input size is {latents.shape[-2]}x{latents.shape[-1]}, need to tiled")
 
+            # Static LR/Text control features do not depend on the denoising step.
+            # The transformer fills this dictionary on the first call and reuses it.
+            control_cache = {}
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
@@ -1052,6 +1056,8 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
                         encoder_hidden_states=prompt_embeds_input,
                         pooled_projections=pooled_prompt_embeds_input,
                         joint_attention_kwargs=self.joint_attention_kwargs,
+                        control_cache=control_cache,
+                        controlnet_conditioning_scale=controlnet_conditioning_scale,
                         return_dict=False,
                     )[0]
                 else:
@@ -1128,6 +1134,8 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
                                     encoder_hidden_states=prompt_embeds_input,
                                     pooled_projections=pooled_prompt_embeds_input,
                                     joint_attention_kwargs=self.joint_attention_kwargs,
+                                    control_cache=control_cache,
+                                    controlnet_conditioning_scale=controlnet_conditioning_scale,
                                     return_dict=False,
                                 )[0]
 

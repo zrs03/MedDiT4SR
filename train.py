@@ -469,6 +469,7 @@ def main(args):
             sample_latents = torch.randn_like(target_latents)
 
         sample_timesteps = get_validation_timesteps(args.validation_num_inference_steps)
+        control_cache = {}
         for i, timestep_value in enumerate(sample_timesteps):
             timestep = timestep_value.expand(sample_latents.shape[0])
             sigma = get_sigmas(timestep, n_dim=sample_latents.ndim, dtype=sample_latents.dtype)
@@ -479,6 +480,7 @@ def main(args):
                 timestep=timestep,
                 encoder_hidden_states=prompt_embeds,
                 pooled_projections=pooled_prompt_embeds,
+                control_cache=control_cache,
                 return_dict=False,
             )[0]
 

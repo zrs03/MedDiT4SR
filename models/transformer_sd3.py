@@ -33,6 +33,8 @@ import safetensors
 
 
 from models.attention import JointTransformerBlock
+from models.layers import StaticControlBlock
+from utils.zero_module import zero_module
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -114,10 +116,36 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
             ]
         )
 
+        # Static condition branch: LR latent and text only. It is deliberately
+        # independent of the denoising latent and timestep, so inference can cache
+        # its per-layer residuals across all solver steps.
+        self.control_static_blocks = nn.ModuleList(
+            [
+                StaticControlBlock(
+                    dim=self.inner_dim,
+                    num_heads=self.config.num_attention_heads,
+                    mlp_ratio=4,
+                )
+                for _ in range(self.config.num_layers)
+            ]
+        )
+        self.control_residual_projections = nn.ModuleList(
+            [zero_module(nn.Linear(self.inner_dim, self.inner_dim, bias=True)) for _ in range(self.config.num_layers)]
+        )
+        # A two-scalar sigmoid gate per layer supplies timestep dependence without
+        # making the static condition branch timestep-dependent.
+        self.control_gate_slope = nn.Parameter(torch.zeros(self.config.num_layers))
+        self.control_gate_bias = nn.Parameter(torch.zeros(self.config.num_layers))
+
         self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=True)
 
         self.gradient_checkpointing = False
+
+    @torch.no_grad()
+    def initialize_static_control_mlps_from_backbone(self) -> None:
+        for control_block, sd3_block in zip(self.control_static_blocks, self.transformer_blocks):
+            control_block.initialize_mlp_from_sd3(sd3_block.ff)
 
     # Copied from diffusers.models.unets.unet_3d_condition.UNet3DConditionModel.enable_forward_chunking
     def enable_forward_chunking(self, chunk_size: Optional[int] = None, dim: int = 0) -> None:
@@ -273,6 +301,8 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
         pooled_projections: torch.FloatTensor = None,
         timestep: torch.LongTensor = None,
         block_controlnet_hidden_states: List = None,
+        control_cache: Optional[Dict[str, Any]] = None,
+        controlnet_conditioning_scale: float = 1.0,
         joint_attention_kwargs: Optional[Dict[str, Any]] = None,
         return_dict: bool = True,
         skip_layers: Optional[List[int]] = None,
@@ -326,10 +356,30 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
         temb = self.time_text_embed(timestep, pooled_projections)
         encoder_hidden_states = self.context_embedder(encoder_hidden_states)
 
-        ## control_dit begin
-        controlnet_image = self.pos_embed(controlnet_image)
-        hidden_states = torch.cat([hidden_states, controlnet_image], dim=-2)
-        ## control_dit end
+        control_states = self.pos_embed(controlnet_image)
+        if control_states.shape[0] != encoder_hidden_states.shape[0]:
+            if encoder_hidden_states.shape[0] % control_states.shape[0] != 0:
+                raise ValueError(
+                    "controlnet_image batch must divide encoder_hidden_states batch; "
+                    "this usually means CFG duplicated text but not the condition."
+                )
+            control_states = control_states.repeat(encoder_hidden_states.shape[0] // control_states.shape[0], 1, 1)
+
+        cache_enabled = control_cache is not None and not torch.is_grad_enabled()
+        cached_residuals = None
+        if cache_enabled and "residuals" in control_cache:
+            cached_residuals = control_cache["residuals"]
+        if cached_residuals is None:
+            static_lr = control_states
+            static_text = encoder_hidden_states
+            cached_residuals = []
+            for control_block, residual_proj in zip(
+                self.control_static_blocks, self.control_residual_projections
+            ):
+                static_lr, static_text, control_mlp = control_block(static_lr, static_text)
+                cached_residuals.append(residual_proj(control_mlp))
+            if cache_enabled:
+                control_cache["residuals"] = cached_residuals
         
         for index_block, block in enumerate(self.transformer_blocks):
             # Skip specified layers
@@ -360,14 +410,20 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
                 )
 
 
-            # controlnet residual
+            # Cached static condition residual; only this scalar gate depends on t.
+            t_gate = torch.sigmoid(
+                self.control_gate_slope[index_block] * (timestep.to(hidden_states.dtype).reshape(-1, 1, 1) / 1000.0)
+                + self.control_gate_bias[index_block]
+            )
+            residual = cached_residuals[index_block]
+            if residual.shape[0] != hidden_states.shape[0]:
+                residual = residual.repeat(hidden_states.shape[0] // residual.shape[0], 1, 1)
+            hidden_states = hidden_states + controlnet_conditioning_scale * t_gate * residual
+
+            # Legacy residual input remains supported for compatible callers.
             if block_controlnet_hidden_states is not None and block.context_pre_only is False:
                 interval_control = len(self.transformer_blocks) / len(block_controlnet_hidden_states)
                 hidden_states = hidden_states + block_controlnet_hidden_states[int(index_block / interval_control)]
-
-        # control_dit begin 
-        hidden_states, hidden_states_control = hidden_states.chunk(2, dim=1)
-        # control_dit end
 
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = self.proj_out(hidden_states)
@@ -411,6 +467,8 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
             raise RuntimeError(f"{model_file} does not exist")
         state_dict = safetensors.torch.load_file(model_file, device="cpu")
         model.load_state_dict(state_dict, strict=False)
+        if not any(key.startswith("control_static_blocks.") for key in state_dict):
+            model.initialize_static_control_mlps_from_backbone()
 
 
         print("Successfully loaded Transformer weights!")

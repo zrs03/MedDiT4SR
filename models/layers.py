@@ -177,3 +177,91 @@ class SemanticAlignmentRefiner(nn.Module):
         if return_gate:
             return control, token_gate
         return control
+
+
+class StaticJointAttention(nn.Module):
+    """Joint LR/Text attention used by the timestep-independent control stream."""
+
+    def __init__(self, dim: int, num_heads: int):
+        super().__init__()
+        if dim % num_heads:
+            raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads}).")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.to_qkv = nn.Linear(dim, dim * 3, bias=True)
+        self.to_out = nn.Linear(dim, dim, bias=True)
+
+    def forward(self, lr: torch.Tensor, text: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        batch = lr.shape[0]
+        lengths = (lr.shape[1], text.shape[1])
+        tokens = torch.cat((lr, text), dim=1)
+        qkv = self.to_qkv(tokens).view(batch, tokens.shape[1], 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+        mixed = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        mixed = mixed.transpose(1, 2).reshape(batch, tokens.shape[1], self.dim)
+        mixed = self.to_out(mixed.to(tokens.dtype))
+        return mixed.split(lengths, dim=1)
+
+
+class SharedControlMLP(nn.Module):
+    """One full-width MLP shared by the LR and text control streams."""
+
+    def __init__(self, dim: int, mlp_ratio: int = 4):
+        super().__init__()
+        self.fc_in = nn.Linear(dim, dim * mlp_ratio)
+        self.act = nn.GELU(approximate="tanh")
+        self.fc_out = nn.Linear(dim * mlp_ratio, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc_out(self.act(self.fc_in(x)))
+
+
+class StaticControlBlock(nn.Module):
+    """Static LR/Text block; it never receives noisy latents or timestep embeddings."""
+
+    def __init__(self, dim: int, num_heads: int, mlp_ratio: int = 4):
+        super().__init__()
+        self.norm_lr_attn = nn.LayerNorm(dim, eps=1e-6)
+        self.norm_text_attn = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = StaticJointAttention(dim, num_heads)
+
+        self.norm_lr_mlp = nn.LayerNorm(dim, eps=1e-6)
+        self.norm_text_mlp = nn.LayerNorm(dim, eps=1e-6)
+        self.w_in_img = nn.Linear(dim, dim, bias=False)
+        self.w_in_txt = nn.Linear(dim, dim, bias=False)
+        self.shared_mlp = SharedControlMLP(dim, mlp_ratio)
+        self.w_back_img = nn.Linear(dim, dim, bias=False)
+        self.w_back_txt = nn.Linear(dim, dim, bias=False)
+
+        nn.init.eye_(self.w_in_img.weight)
+        nn.init.eye_(self.w_in_txt.weight)
+        nn.init.eye_(self.w_back_img.weight)
+        nn.init.eye_(self.w_back_txt.weight)
+
+    @torch.no_grad()
+    def initialize_mlp_from_sd3(self, source_ff: nn.Module) -> None:
+        """Copy the compatible SD3 image-stream GELU MLP weights when available."""
+        try:
+            source_in = source_ff.net[0].proj
+            source_out = source_ff.net[2]
+        except (AttributeError, IndexError):
+            return
+        if source_in.weight.shape == self.shared_mlp.fc_in.weight.shape:
+            self.shared_mlp.fc_in.load_state_dict(source_in.state_dict())
+        if source_out.weight.shape == self.shared_mlp.fc_out.weight.shape:
+            self.shared_mlp.fc_out.load_state_dict(source_out.state_dict())
+
+    def forward(
+        self, lr: torch.Tensor, text: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        lr_attn, text_attn = self.attn(self.norm_lr_attn(lr), self.norm_text_attn(text))
+        lr = lr + lr_attn
+        text = text + text_attn
+
+        u_img = self.shared_mlp(self.w_in_img(self.norm_lr_mlp(lr)))
+        u_txt = self.shared_mlp(self.w_in_txt(self.norm_text_mlp(text)))
+        lr = lr + self.w_back_img(u_img)
+        text = text + self.w_back_txt(u_txt)
+        return lr, text, u_img
