@@ -205,21 +205,8 @@ class StaticJointAttention(nn.Module):
         return mixed.split(lengths, dim=1)
 
 
-class SharedControlMLP(nn.Module):
-    """One full-width MLP shared by the LR and text control streams."""
-
-    def __init__(self, dim: int, mlp_ratio: int = 4):
-        super().__init__()
-        self.fc_in = nn.Linear(dim, dim * mlp_ratio)
-        self.act = nn.GELU(approximate="tanh")
-        self.fc_out = nn.Linear(dim * mlp_ratio, dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc_out(self.act(self.fc_in(x)))
-
-
 class StaticControlBlock(nn.Module):
-    """Static LR/Text block; it never receives noisy latents or timestep embeddings."""
+    """Static LR/Text attention plus a timestep-conditioned LR control branch."""
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: int = 4):
         super().__init__()
@@ -227,41 +214,42 @@ class StaticControlBlock(nn.Module):
         self.norm_text_attn = nn.LayerNorm(dim, eps=1e-6)
         self.attn = StaticJointAttention(dim, num_heads)
 
-        self.norm_lr_mlp = nn.LayerNorm(dim, eps=1e-6)
-        self.norm_text_mlp = nn.LayerNorm(dim, eps=1e-6)
-        self.w_in_img = nn.Linear(dim, dim, bias=False)
-        self.w_in_txt = nn.Linear(dim, dim, bias=False)
-        self.shared_mlp = SharedControlMLP(dim, mlp_ratio)
-        self.w_back_img = nn.Linear(dim, dim, bias=False)
-        self.w_back_txt = nn.Linear(dim, dim, bias=False)
-
-        nn.init.eye_(self.w_in_img.weight)
-        nn.init.eye_(self.w_in_txt.weight)
-        nn.init.eye_(self.w_back_img.weight)
-        nn.init.eye_(self.w_back_txt.weight)
+        # This branch receives temb at every denoising step. It deliberately has
+        # AdaLN shift/scale conditioning but no output gate.
+        self.norm_control = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.control_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(dim, dim * 2, bias=True),
+        )
+        nn.init.zeros_(self.control_modulation[-1].weight)
+        nn.init.zeros_(self.control_modulation[-1].bias)
+        self.control_ffn = nn.Sequential(
+            nn.Linear(dim, dim * mlp_ratio),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(dim * mlp_ratio, dim),
+        )
 
     @torch.no_grad()
     def initialize_mlp_from_sd3(self, source_ff: nn.Module) -> None:
-        """Copy the compatible SD3 image-stream GELU MLP weights when available."""
+        """Initialize the control FFN from a compatible SD3 image-stream MLP."""
         try:
             source_in = source_ff.net[0].proj
             source_out = source_ff.net[2]
         except (AttributeError, IndexError):
             return
-        if source_in.weight.shape == self.shared_mlp.fc_in.weight.shape:
-            self.shared_mlp.fc_in.load_state_dict(source_in.state_dict())
-        if source_out.weight.shape == self.shared_mlp.fc_out.weight.shape:
-            self.shared_mlp.fc_out.load_state_dict(source_out.state_dict())
+        if source_in.weight.shape == self.control_ffn[0].weight.shape:
+            self.control_ffn[0].load_state_dict(source_in.state_dict())
+        if source_out.weight.shape == self.control_ffn[2].weight.shape:
+            self.control_ffn[2].load_state_dict(source_out.state_dict())
 
     def forward(
         self, lr: torch.Tensor, text: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         lr_attn, text_attn = self.attn(self.norm_lr_attn(lr), self.norm_text_attn(text))
-        lr = lr + lr_attn
-        text = text + text_attn
+        # These updated states flow directly into the next static control block.
+        return lr + lr_attn, text + text_attn
 
-        u_img = self.shared_mlp(self.w_in_img(self.norm_lr_mlp(lr)))
-        u_txt = self.shared_mlp(self.w_in_txt(self.norm_text_mlp(text)))
-        lr = lr + self.w_back_img(u_img)
-        text = text + self.w_back_txt(u_txt)
-        return lr, text, u_img
+    def control_features(self, lr: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+        shift, scale = self.control_modulation(temb).chunk(2, dim=-1)
+        lr = self.norm_control(lr) * (1 + scale[:, None, :]) + shift[:, None, :]
+        return self.control_ffn(lr)

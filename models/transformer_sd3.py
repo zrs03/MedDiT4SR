@@ -132,10 +132,6 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
         self.control_residual_projections = nn.ModuleList(
             [zero_module(nn.Linear(self.inner_dim, self.inner_dim, bias=True)) for _ in range(self.config.num_layers)]
         )
-        # A two-scalar sigmoid gate per layer supplies timestep dependence without
-        # making the static condition branch timestep-dependent.
-        self.control_gate_slope = nn.Parameter(torch.zeros(self.config.num_layers))
-        self.control_gate_bias = nn.Parameter(torch.zeros(self.config.num_layers))
 
         self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=True)
@@ -365,21 +361,22 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
                 )
             control_states = control_states.repeat(encoder_hidden_states.shape[0] // control_states.shape[0], 1, 1)
 
+        # LR/text attention states do not depend on noisy latents or timestep, so
+        # cache those states. The FFN side branch is temb-conditioned and runs below
+        # on every denoising step to produce fresh residuals.
         cache_enabled = control_cache is not None and not torch.is_grad_enabled()
-        cached_residuals = None
-        if cache_enabled and "residuals" in control_cache:
-            cached_residuals = control_cache["residuals"]
-        if cached_residuals is None:
+        static_lr_states = None
+        if cache_enabled and "lr_states" in control_cache:
+            static_lr_states = control_cache["lr_states"]
+        if static_lr_states is None:
             static_lr = control_states
             static_text = encoder_hidden_states
-            cached_residuals = []
-            for control_block, residual_proj in zip(
-                self.control_static_blocks, self.control_residual_projections
-            ):
-                static_lr, static_text, control_mlp = control_block(static_lr, static_text)
-                cached_residuals.append(residual_proj(control_mlp))
+            static_lr_states = []
+            for control_block in self.control_static_blocks:
+                static_lr, static_text = control_block(static_lr, static_text)
+                static_lr_states.append(static_lr)
             if cache_enabled:
-                control_cache["residuals"] = cached_residuals
+                control_cache["lr_states"] = static_lr_states
         
         for index_block, block in enumerate(self.transformer_blocks):
             # Skip specified layers
@@ -410,15 +407,12 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
                 )
 
 
-            # Cached static condition residual; only this scalar gate depends on t.
-            t_gate = torch.sigmoid(
-                self.control_gate_slope[index_block] * (timestep.to(hidden_states.dtype).reshape(-1, 1, 1) / 1000.0)
-                + self.control_gate_bias[index_block]
-            )
-            residual = cached_residuals[index_block]
-            if residual.shape[0] != hidden_states.shape[0]:
-                residual = residual.repeat(hidden_states.shape[0] // residual.shape[0], 1, 1)
-            hidden_states = hidden_states + controlnet_conditioning_scale * t_gate * residual
+            static_lr = static_lr_states[index_block]
+            if static_lr.shape[0] != hidden_states.shape[0]:
+                static_lr = static_lr.repeat(hidden_states.shape[0] // static_lr.shape[0], 1, 1)
+            control_features = self.control_static_blocks[index_block].control_features(static_lr, temb)
+            residual = self.control_residual_projections[index_block](control_features)
+            hidden_states = hidden_states + controlnet_conditioning_scale * residual
 
             # Legacy residual input remains supported for compatible callers.
             if block_controlnet_hidden_states is not None and block.context_pre_only is False:
