@@ -206,21 +206,27 @@ class StaticJointAttention(nn.Module):
 
 
 class StaticControlBlock(nn.Module):
-    """Static LR/Text attention plus a timestep-conditioned LR control branch."""
+    """Text queries fixed LR key/value; LR also feeds a conditioned control FFN."""
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: int = 4):
         super().__init__()
-        self.norm_lr_attn = nn.LayerNorm(dim, eps=1e-6)
-        self.norm_text_attn = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = StaticJointAttention(dim, num_heads)
+        if dim % num_heads:
+            raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads}).")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
 
-        # This branch receives temb at every denoising step. It deliberately has
-        # AdaLN shift/scale conditioning but no output gate.
+        self.norm_lr_kv = nn.LayerNorm(dim, eps=1e-6)
+        self.norm_text_q = nn.LayerNorm(dim, eps=1e-6)
+        self.to_q = nn.Linear(dim, dim, bias=True)
+        self.to_kv = nn.Linear(dim, dim * 2, bias=True)
+        self.to_out = nn.Linear(dim, dim, bias=True)
+
+        # The LR token sequence stays spatially aligned with the noisy latent.
+        # This separate side branch is modulated by global c/temb and then
+        # projected through a zero-initialized Linear in the transformer.
         self.norm_control = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.control_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(dim, dim * 2, bias=True),
-        )
+        self.control_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 2, bias=True))
         nn.init.zeros_(self.control_modulation[-1].weight)
         nn.init.zeros_(self.control_modulation[-1].bias)
         self.control_ffn = nn.Sequential(
@@ -228,6 +234,25 @@ class StaticControlBlock(nn.Module):
             nn.GELU(approximate="tanh"),
             nn.Linear(dim * mlp_ratio, dim),
         )
+        self.text_condition_proj = nn.Linear(dim, dim, bias=False)
+
+    def prepare_lr_kv(self, lr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, length, _ = lr.shape
+        k, v = self.to_kv(self.norm_lr_kv(lr)).chunk(2, dim=-1)
+        k = k.view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+        return k, v
+
+    def update_text(
+        self, text: torch.Tensor, lr_kv: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        batch, length, _ = text.shape
+        q = self.to_q(self.norm_text_q(text))
+        q = q.view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+        k, v = lr_kv
+        attended = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        attended = attended.transpose(1, 2).reshape(batch, length, self.dim)
+        return text + self.to_out(attended.to(text.dtype))
 
     @torch.no_grad()
     def initialize_mlp_from_sd3(self, source_ff: nn.Module) -> None:
@@ -242,14 +267,12 @@ class StaticControlBlock(nn.Module):
         if source_out.weight.shape == self.control_ffn[2].weight.shape:
             self.control_ffn[2].load_state_dict(source_out.state_dict())
 
-    def forward(
-        self, lr: torch.Tensor, text: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        lr_attn, text_attn = self.attn(self.norm_lr_attn(lr), self.norm_text_attn(text))
-        # These updated states flow directly into the next static control block.
-        return lr + lr_attn, text + text_attn
-
-    def control_features(self, lr: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
-        shift, scale = self.control_modulation(temb).chunk(2, dim=-1)
+    def control_features(
+        self, lr: torch.Tensor, text: torch.Tensor, temb: torch.Tensor
+    ) -> torch.Tensor:
+        # The attention-updated text sequence conditions the spatial LR branch
+        # through a pooled vector; output remains [B, LR_tokens, dim].
+        c = temb + self.text_condition_proj(text.mean(dim=1))
+        shift, scale = self.control_modulation(c).chunk(2, dim=-1)
         lr = self.norm_control(lr) * (1 + scale[:, None, :]) + shift[:, None, :]
         return self.control_ffn(lr)

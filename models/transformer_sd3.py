@@ -116,9 +116,9 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
             ]
         )
 
-        # Static condition branch: LR latent and text only. It is deliberately
-        # independent of the denoising latent and timestep, so inference can cache
-        # its per-layer residuals across all solver steps.
+        # Control branch: LR supplies cached K/V and the spatial FFN input;
+        # text supplies Q. Only LR K/V is step-independent and cached. The
+        # temb-conditioned FFN residual is recomputed at every denoising step.
         self.control_static_blocks = nn.ModuleList(
             [
                 StaticControlBlock(
@@ -361,22 +361,25 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
                 )
             control_states = control_states.repeat(encoder_hidden_states.shape[0] // control_states.shape[0], 1, 1)
 
-        # LR/text attention states do not depend on noisy latents or timestep, so
-        # cache those states. The FFN side branch is temb-conditioned and runs below
-        # on every denoising step to produce fresh residuals.
+        # LR is fixed across denoising steps. Cache each block's projected K/V;
+        # text supplies Q and is updated through the control blocks on each call.
         cache_enabled = control_cache is not None and not torch.is_grad_enabled()
-        static_lr_states = None
-        if cache_enabled and "lr_states" in control_cache:
-            static_lr_states = control_cache["lr_states"]
-        if static_lr_states is None:
-            static_lr = control_states
-            static_text = encoder_hidden_states
-            static_lr_states = []
-            for control_block in self.control_static_blocks:
-                static_lr, static_text = control_block(static_lr, static_text)
-                static_lr_states.append(static_lr)
+        cached_lr_kvs = None
+        if cache_enabled and "lr_kvs" in control_cache:
+            cached_lr_kvs = control_cache["lr_kvs"]
+        if cached_lr_kvs is None:
+            cached_lr_kvs = [
+                control_block.prepare_lr_kv(control_states)
+                for control_block in self.control_static_blocks
+            ]
             if cache_enabled:
-                control_cache["lr_states"] = static_lr_states
+                control_cache["lr_kvs"] = cached_lr_kvs
+
+        control_text = encoder_hidden_states
+        control_text_states = []
+        for control_block, lr_kv in zip(self.control_static_blocks, cached_lr_kvs):
+            control_text = control_block.update_text(control_text, lr_kv)
+            control_text_states.append(control_text)
         
         for index_block, block in enumerate(self.transformer_blocks):
             # Skip specified layers
@@ -407,11 +410,21 @@ class SD3Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOrigi
                 )
 
 
-            static_lr = static_lr_states[index_block]
+            static_lr = control_states
             if static_lr.shape[0] != hidden_states.shape[0]:
                 static_lr = static_lr.repeat(hidden_states.shape[0] // static_lr.shape[0], 1, 1)
-            control_features = self.control_static_blocks[index_block].control_features(static_lr, temb)
+            control_text = control_text_states[index_block]
+            if control_text.shape[0] != hidden_states.shape[0]:
+                control_text = control_text.repeat(hidden_states.shape[0] // control_text.shape[0], 1, 1)
+            control_features = self.control_static_blocks[index_block].control_features(
+                static_lr, control_text, temb
+            )
             residual = self.control_residual_projections[index_block](control_features)
+            if residual.shape[1] != hidden_states.shape[1]:
+                raise ValueError(
+                    "Control residual token count must match noisy latent token count: "
+                    f"got {residual.shape[1]} and {hidden_states.shape[1]}."
+                )
             hidden_states = hidden_states + controlnet_conditioning_scale * residual
 
             # Legacy residual input remains supported for compatible callers.

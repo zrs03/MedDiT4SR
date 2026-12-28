@@ -1021,9 +1021,9 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
             else:
                 print(f"[Tiled Latent]: the input size is {latents.shape[-2]}x{latents.shape[-1]}, need to tiled")
 
-            # Static LR/Text control features do not depend on the denoising step.
-            # The transformer fills this dictionary on the first call and reuses it.
+            # Cache LR K/V projections. Tiled inference keeps a separate cache per tile group.
             control_cache = {}
+            control_cache_by_tile = {}
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
@@ -1127,6 +1127,7 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
                                 # img_list_t = torch.cat(img_list, dim=0)
                                 #print(input_list_t.shape, cond_list_t.shape, img_list_t.shape, fg_mask_list_t.shape)
 
+                                tile_control_cache = control_cache_by_tile.setdefault((row, col), {})
                                 noise_pred = self.transformer(
                                     hidden_states=input_list_t,
                                     controlnet_image=cond_list_t,
@@ -1134,7 +1135,7 @@ class StableDiffusion3ControlNetPipeline(DiffusionPipeline, SD3LoraLoaderMixin, 
                                     encoder_hidden_states=prompt_embeds_input,
                                     pooled_projections=pooled_prompt_embeds_input,
                                     joint_attention_kwargs=self.joint_attention_kwargs,
-                                    control_cache=control_cache,
+                                    control_cache=tile_control_cache,
                                     controlnet_conditioning_scale=controlnet_conditioning_scale,
                                     return_dict=False,
                                 )[0]
